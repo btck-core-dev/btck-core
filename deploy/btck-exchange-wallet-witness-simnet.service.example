@@ -1,0 +1,34 @@
+# Review-only Simnet candidate. Not installed/enabled. Not production custody.
+# Local sibling directories simulate failures; they are not independent hosts.
+[Unit]
+Description=BTC-K isolated Simnet witness and trusted local anchor candidate
+After=network-online.target
+
+[Service]
+Type=simple
+User=btck-witness
+WorkingDirectory=/opt/btck-wallet-candidate
+Environment=PYTHONPATH=/opt/btck-wallet-candidate/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+StateDirectory=btck-exchange-witness btck-exchange-anchor
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -m exchange_wallet.journal_service serve-witness --network simnet --journal-db /var/lib/btck-exchange-witness/journal.db --anchor-db /var/lib/btck-exchange-anchor/anchor.db --rpc-token-file /etc/btck-wallet-lab/witness/rpc-token --port 17114
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/btck-exchange-witness /var/lib/btck-exchange-anchor
+MemoryMax=2G
+CPUQuota=100%
+TasksMax=128

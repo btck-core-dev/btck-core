@@ -7,6 +7,8 @@ Zero external dependencies (uses standard library asyncio).
 """
 
 import asyncio
+import copy
+import hashlib
 import hmac
 import json
 import logging
@@ -25,6 +27,7 @@ from consensus.safeguards import consensus_guardian, SignedNetworkAlert, Network
 from config.network import NetworkConfig, load_network
 from node.chain_store import ChainStore
 from node.utxo_set import UTXOEntry
+from node.wallet_state import WalletStateSnapshots
 from privacy.wallet_engine import transaction_from_dict, transaction_to_dict
 
 logging.basicConfig(
@@ -84,6 +87,11 @@ class BTCKDaemon:
         self.data_dir = self.network.data_dir(data_root)
         self.dag = BlockDAG(network=self.network)
         self.mempool: Dict[str, Any] = {}
+        self._mempool_validation_proofs={}
+        self._tx_admission_lock=asyncio.Lock()
+        self._relay_signature_tokens=120.0
+        self._relay_budget_time=time.monotonic()
+        self._wallet_state_snapshots = None
         self.chain_store: Optional[ChainStore] = None
         self.replayed_blocks = 0
         self.latest_checkpoint_sequence = 0
@@ -100,6 +108,9 @@ class BTCKDaemon:
             p2p_port=p2p_port,
             seed_peers=seed_peers,
             block_acceptor=self.accept_block,
+            transaction_acceptor=self.accept_relayed_transaction,
+            transaction_getter=lambda txid:self.mempool.get(txid),
+            transaction_inventory=lambda:list(self.mempool),
         )
         self.server: Optional[asyncio.Server] = None
         self.running = False
@@ -111,9 +122,19 @@ class BTCKDaemon:
         )
 
     def accept_block(self, block: DAGBlock) -> bool:
+        old_tip = self.dag.selected_tip
         commit_hook = self._persist_accepted_block if self.chain_store else None
         accepted = self.dag.add_block(block, commit_hook=commit_hook)
         if accepted:
+            if (self._wallet_state_snapshots is not None and self.dag.selected_tip != old_tip
+                    and self.dag.blocks[self.dag.selected_tip].selected_parent != old_tip):
+                # Conservatively discard auxiliary read sessions on nonlinear
+                # selected-view movement; never alter consensus acceptance.
+                try:
+                    self._wallet_state_snapshots.mark_reorganized()
+                except Exception:
+                    # A broken optional reader cannot alter block acceptance.
+                    self._wallet_state_snapshots = None
             # With no transactions there is nothing to remove from mempool;
             # constructing a lifetime selected-chain set is wasted O(height).
             if block.transactions:
@@ -149,6 +170,36 @@ class BTCKDaemon:
                     # consensus-valid block or diverge from peers.
                     logger.exception("Failed to write consensus snapshot at sequence %d", sequence)
 
+    @staticmethod
+    def _transaction_bytes(tx):
+        return json.dumps(transaction_to_dict(tx),sort_keys=True,separators=(',',':')).encode()
+
+    @staticmethod
+    def _input_record(entry):
+        if entry is None:return None
+        return (entry.amount_satk,entry.P_onetime_hex,entry.R_ephem_hex,entry.is_coinbase,
+                entry.timelock_until_height,entry.kind,entry.block_height if entry.is_coinbase else None)
+
+    def _remember_mempool_proof(self,tx,height,view,fee):
+        self._mempool_validation_proofs[tx.txid]=(hashlib.sha256(self._transaction_bytes(tx)).digest(),height,
+            {(i.prev_txid,i.prev_vout):self._input_record(view.get((i.prev_txid,i.prev_vout))) for i in tx.inputs},fee)
+
+    def _validate_mempool_entry(self,tx,height,view):
+        proof=self._mempool_validation_proofs.get(tx.txid)
+        if proof and height>=proof[1] and hashlib.sha256(self._transaction_bytes(tx)).digest()==proof[0]:
+            current={(i.prev_txid,i.prev_vout):self._input_record(view.get((i.prev_txid,i.prev_vout))) for i in tx.inputs}
+            if current==proof[2] and all(value is not None for value in current.values()):
+                return True,'',proof[3]
+        valid,error,fee=self.dag.utxo_set.validate_transaction(tx,height,view)
+        if valid:self._remember_mempool_proof(tx,height,view,fee)
+        return valid,error,fee
+
+    @staticmethod
+    def _apply_mempool_transaction(overlay,tx,height):
+        for inp in tx.inputs:overlay.pop((inp.prev_txid,inp.prev_vout),None)
+        for index,out in enumerate(tx.outputs):
+            overlay[(tx.txid,index)]=UTXOEntry(out.amount_satk,out.P_onetime_hex,out.R_ephem_hex,height,kind='standard')
+
     def _mempool_overlay(self):
         # A full deepcopy is proportional to lifetime UTXO count and blocked
         # the single-threaded RPC/mining loop for more than ten seconds on
@@ -160,35 +211,32 @@ class BTCKDaemon:
         # dramatically shorter on a busy DAG and must never be used here.
         height = len(self.dag.virtual_blue_order) - 1
         for tx in self.mempool.values():
-            valid, error, _ = self.dag.utxo_set.validate_transaction(tx, height, overlay)
-            if not valid:
-                raise ValueError(f"Mempool invariant failed for {tx.txid}: {error}")
-            for tx_input in tx.inputs:
-                overlay.pop((tx_input.prev_txid, tx_input.prev_vout))
-            for index, output in enumerate(tx.outputs):
-                overlay[(tx.txid, index)] = UTXOEntry(
-                    amount_satk=output.amount_satk,
-                    P_onetime_hex=output.P_onetime_hex,
-                    R_ephem_hex=output.R_ephem_hex,
-                    block_height=height,
-                    kind="standard",
-                )
+            valid,error,_=self._validate_mempool_entry(tx,height,overlay)
+            if not valid:raise ValueError(f'Mempool invariant failed for {tx.txid}: {error}')
+            self._apply_mempool_transaction(overlay,tx,height)
         return overlay
 
     def _revalidate_mempool(self) -> None:
-        pending = list(self.mempool.values())
-        self.mempool = {}
+        pending=list(self.mempool.values());self.mempool={}
+        overlay=UTXOOverlay(self.dag.utxo_set.utxos)
+        height=len(self.dag.virtual_blue_order)-1
         for tx in pending:
-            try:
-                self.submit_transaction(tx)
-            except ValueError:
-                logger.info("Evicted invalidated mempool transaction %s", tx.txid)
+            valid,_,_=self._validate_mempool_entry(tx,height,overlay)
+            if valid:
+                self.mempool[tx.txid]=tx
+                self._apply_mempool_transaction(overlay,tx,height)
+            else:logger.info('Evicted invalidated mempool transaction %s',tx.txid)
+        self._mempool_validation_proofs={txid:proof for txid,proof in self._mempool_validation_proofs.items() if txid in self.mempool}
+
+    def _check_mempool_capacity(self,tx):
+        if len(self.mempool)>=1000:raise ValueError('Mempool capacity reached')
+        size=len(self._transaction_bytes(tx))
+        if size>128*1024 or sum(len(self._transaction_bytes(t)) for t in self.mempool.values())+size>16*1024*1024:
+            raise ValueError('Mempool transaction byte budget exceeded')
 
     def submit_transaction(self, tx) -> dict:
         if tx.txid in self.mempool:
             return {"accepted": True, "txid": tx.txid, "status": "already-in-mempool"}
-        if len(self.mempool) >= 1000:
-            raise ValueError("Mempool capacity reached")
         if len(tx.inputs) > 100 or len(tx.outputs) > 100:
             raise ValueError("Transaction exceeds input/output limit")
         # Bound duplicate-confirmation lookup. Scanning the lifetime DAG on
@@ -198,13 +246,79 @@ class BTCKDaemon:
         for block_hash in reversed(self.dag.virtual_blue_order[-2048:]):
             if tx.txid in self.dag.utxo_set.get_block_accepted_txids(block_hash):
                 return {"accepted": True, "txid": tx.txid, "status": "confirmed"}
+        self._check_mempool_capacity(tx)
         overlay = self._mempool_overlay()
         height = len(self.dag.virtual_blue_order) - 1
         valid, error, fee_sats = self.dag.utxo_set.validate_transaction(tx, height, overlay)
         if not valid:
             raise ValueError(error)
+        self._remember_mempool_proof(tx,height,overlay,fee_sats)
         self.mempool[tx.txid] = tx
         return {"accepted": True, "txid": tx.txid, "status": "mempool", "fee_satk": fee_sats}
+
+    def _transaction_input_view(self, tx, height):
+        needed={(i.prev_txid,i.prev_vout) for i in tx.inputs}
+        view={point:copy.copy(self.dag.utxo_set.utxos[point]) for point in needed if point in self.dag.utxo_set.utxos}
+        # Existing mempool entries were validated and are revalidated on blocks.
+        # Capture only this transaction's inputs, never the lifetime UTXO map.
+        for pending in self.mempool.values():
+            for inp in pending.inputs:view.pop((inp.prev_txid,inp.prev_vout),None)
+            for index,out in enumerate(pending.outputs):
+                point=(pending.txid,index)
+                if point in needed:
+                    view[point]=UTXOEntry(out.amount_satk,out.P_onetime_hex,out.R_ephem_hex,height,kind='standard')
+        return view
+
+    async def _admit_transaction_async(self, tx, *, remote=False):
+        if tx.txid in self.mempool:
+            return {'accepted':True,'txid':tx.txid,'status':'already-in-mempool'}
+        if not 1<=len(tx.inputs)<=100 or not 1<=len(tx.outputs)<=100:
+            raise ValueError('Transaction exceeds input/output limit')
+        if remote:
+            now=time.monotonic()
+            self._relay_signature_tokens=min(120.0,self._relay_signature_tokens+2*(now-self._relay_budget_time))
+            self._relay_budget_time=now
+            if self._tx_admission_lock.locked() or self._relay_signature_tokens<len(tx.inputs):
+                return {'accepted':False,'retryable':True}
+            self._relay_signature_tokens-=len(tx.inputs)
+        async with self._tx_admission_lock:
+            if tx.txid in self.mempool:
+                return {'accepted':True,'txid':tx.txid,'status':'already-in-mempool'}
+            for block_hash in reversed(self.dag.virtual_blue_order[-2048:]):
+                if tx.txid in self.dag.utxo_set.get_block_accepted_txids(block_hash):
+                    return {'accepted':True,'txid':tx.txid,'status':'confirmed'}
+            self._check_mempool_capacity(tx)
+            height=len(self.dag.virtual_blue_order)-1
+            view=self._transaction_input_view(tx,height)
+            if remote and len(view)<len({(i.prev_txid,i.prev_vout) for i in tx.inputs}):
+                return {'accepted':False,'retryable':True}
+            task=asyncio.create_task(asyncio.to_thread(self.dag.utxo_set.validate_transaction,tx,height,view))
+            try:valid,error,fee=await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await asyncio.shield(task)
+                raise
+            if not valid:raise ValueError(error)
+            current_height=len(self.dag.virtual_blue_order)-1
+            # Crypto validation is bound to immutable input records. A chain or
+            # mempool change cannot admit an input which was spent meanwhile.
+            if current_height<height or self._transaction_input_view(tx,current_height)!=view:
+                if remote:return {'accepted':False,'retryable':True}
+                raise ValueError('Input state changed during validation; retry the SAME transaction')
+            self._check_mempool_capacity(tx)
+            self._remember_mempool_proof(tx,height,view,fee)
+            self.mempool[tx.txid]=tx
+            return {'accepted':True,'txid':tx.txid,'status':'mempool','fee_satk':fee}
+
+    async def accept_relayed_transaction(self, tx):
+        return await self._admit_transaction_async(tx,remote=True)
+
+    def _template_transactions(self):
+        selected=[];size=0;inputs=0
+        for tx in self.mempool.values():
+            encoded=self._transaction_bytes(tx)
+            if size+len(encoded)>1024*1024 or inputs+len(tx.inputs)>128:break
+            selected.append(transaction_to_dict(tx));size+=len(encoded);inputs+=len(tx.inputs)
+        return selected
 
     async def handle_http_request(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
@@ -307,7 +421,8 @@ class BTCKDaemon:
 
     @staticmethod
     def _method_requires_auth(method: str) -> bool:
-        return method in {"submitAlert", "addPeer", "submitBlock", "submitTransaction", "scanStealthBalance"}
+        return method in {"submitAlert", "addPeer", "submitBlock", "submitTransaction", "scanStealthBalance",
+                          "getWalletStatePage", "releaseWalletStateSnapshot"}
 
     def _authorized(self, headers: dict) -> bool:
         if not self.rpc_token:
@@ -325,6 +440,8 @@ class BTCKDaemon:
         dag_info["state_root_is_checkpoint"] = bool(self.latest_checkpoint_state_root)
         dag_info["state_root_checkpoint_sequence"] = self.latest_checkpoint_sequence
         return {
+            "wallet_state": {"format":"btck-wallet-state-v1","trust_model":"operator-node-rpc"},
+            "transaction_relay": {"enabled": True, "capable_peers":sum(1 for p in self.p2p.peers.values() if p.handshake_complete and p.tx_relay),"protocol":"tx-relay-v1"},
             "version": "1.0.0-cypherpunk",
             "protocol_version": 1,
             "network": {
@@ -479,6 +596,36 @@ class BTCKDaemon:
         if method == "getInfo":
             return {"jsonrpc": "2.0", "result": self.get_node_info(), "id": req_id}
 
+        elif method == 'getWalletChainAnchor':
+            try:
+                if (not isinstance(params,dict) or set(params) != {'height','hash'}
+                        or type(params['height']) is not int or params['height'] < 0
+                        or not isinstance(params['hash'],str) or len(params['hash']) != 64):
+                    raise ValueError('Expected an explicit canonical height and hash')
+                order = self.dag.virtual_blue_order
+                height = params['height']
+                if height >= len(order) or order[height] != params['hash']:
+                    raise ValueError('Canonical wallet anchor is unavailable or differs')
+                return {'jsonrpc':'2.0','result':{'format':'btck-wallet-anchor-v1',
+                    'network':{'name':self.network.name,'chain_id':self.network.chain_id,
+                               'genesis_hash':self.dag.genesis_hash,'consensus_fingerprint':self.network.consensus_fingerprint},
+                    'height':height,'hash':order[height],'tip_height':len(order)-1},'id':req_id}
+            except (ValueError,TypeError) as error:
+                return {'jsonrpc':'2.0','error':{'code':-28,'message':str(error)},'id':req_id}
+
+        elif method in {'getWalletStatePage','releaseWalletStateSnapshot'}:
+            try:
+                if (self._wallet_state_snapshots is None or self._wallet_state_snapshots.dag is not self.dag
+                        or self._wallet_state_snapshots.source is not self.dag.utxo_set.utxos):
+                    if self._wallet_state_snapshots is not None:
+                        self._wallet_state_snapshots.invalidate()
+                    self._wallet_state_snapshots = WalletStateSnapshots(self.dag)
+                manager = self._wallet_state_snapshots
+                result = manager.page(params) if method == 'getWalletStatePage' else manager.release(params)
+                return {'jsonrpc':'2.0','result':result,'id':req_id}
+            except (ValueError,TypeError) as error:
+                return {'jsonrpc':'2.0','error':{'code':-28,'message':str(error)},'id':req_id}
+
         elif method == "getWalletSyncPage":
             try:
                 return {
@@ -566,8 +713,9 @@ class BTCKDaemon:
                     "target_bits": target_bits,
                     "blue_score": selected.blue_score + 1,
                     "timestamp": max(time.time(), max(self.dag.blocks[parent].timestamp for parent in tips) + 0.000001),
-                    "transactions": [transaction_to_dict(tx) for tx in self.mempool.values()],
+                    "transactions": self._template_transactions(),
                     "mempool_size": len(self.mempool),
+                    "transaction_relay_peers": sum(1 for p in self.p2p.peers.values() if p.handshake_complete and p.tx_relay),
                 },
                 "id": req_id
             }
@@ -615,7 +763,8 @@ class BTCKDaemon:
         elif method == "submitTransaction":
             try:
                 tx = transaction_from_dict(params.get("transaction"))
-                result = self.submit_transaction(tx)
+                result = await self._admit_transaction_async(tx)
+                result["relay_peers"] = await self.p2p.broadcast_transaction(tx.txid)
                 return {"jsonrpc": "2.0", "result": result, "id": req_id}
             except Exception as e:
                 return {"jsonrpc": "2.0", "error": {"code": -32602, "message": str(e)}, "id": req_id}

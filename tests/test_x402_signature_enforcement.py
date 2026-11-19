@@ -168,7 +168,7 @@ class TestX402SignatureEnforcement(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(success)
         self.assertIn("does not match this invoice", msg)
 
-    def test_exchange_withdrawal_insufficient_balance(self):
+    def test_retired_exchange_bridge_rejects_withdrawals(self):
         dag = BlockDAG(network="simnet")
         adapter = ExchangeRPCAdapter(dag)
         # Attempt to withdraw 10.0 BTCK with 0 balance
@@ -176,7 +176,7 @@ class TestX402SignatureEnforcement(unittest.IsolatedAsyncioTestCase):
         resp = adapter.handle_rpc("sendtoaddress", [dest, 10.0, "test"])
         self.assertIsInstance(resp, dict)
         self.assertIn("error", resp)
-        self.assertIn("Insufficient exchange balance", resp["error"])
+        self.assertIn("Legacy exchange adapter is disabled", resp["error"])
 
     def test_public_gateway_needs_only_explicit_treasury_address(self):
         public_only = AIRPCGateway(

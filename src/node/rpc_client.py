@@ -11,7 +11,13 @@ from urllib.parse import urlparse
 
 
 class RPCError(RuntimeError):
-    pass
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+class RPCTransportError(RPCError):
+    """The transport failed; a submitted transaction may still have executed."""
 
 
 class InProcessNodeRPCClient:
@@ -27,7 +33,7 @@ class InProcessNodeRPCClient:
             {"jsonrpc": "2.0", "id": self._request_id, "method": method, "params": params or {}}
         )
         if "error" in response:
-            raise RPCError(response["error"].get("message", "Node RPC error"))
+            raise RPCError(response["error"].get("message", "Node RPC error"), code=response["error"].get('code'))
         return response.get("result")
 
 
@@ -70,7 +76,7 @@ class HTTPNodeRPCClient:
             succeeded = True
             return result
         except asyncio.TimeoutError as exc:
-            raise RPCError(
+            raise RPCTransportError(
                 f"Node RPC timed out after {deadline:.1f}s: {method}"
             ) from exc
         finally:
@@ -126,9 +132,12 @@ class HTTPNodeRPCClient:
                 await writer.wait_closed()
             except Exception:
                 pass
+        status_fields = status.split()
+        if len(status_fields) >= 2 and status_fields[1] in {'502', '503', '504'}:
+            raise RPCTransportError('Node RPC backend is temporarily unavailable')
         if " 200 " not in status:
             raise RPCError(f"Node RPC HTTP failure: {status}")
         response = json.loads(body.decode("utf-8"))
         if "error" in response:
-            raise RPCError(response["error"].get("message", "Node RPC error"))
+            raise RPCError(response["error"].get("message", "Node RPC error"), code=response["error"].get('code'))
         return response.get("result")

@@ -50,38 +50,15 @@ class TestDexAndExchange(unittest.TestCase):
         info = pool.get_pool_info()
         self.assertIn("spot_price_usdt", info)
 
-    def test_exchange_bridge(self):
-        dag = BlockDAG(network="simnet")
-        bridge = ExchangeRPCAdapter(dag)
-
-        # 1. getblockchaininfo
-        chain_info = bridge.handle_rpc("getblockchaininfo", [])
-        self.assertEqual(chain_info["chain"], "main")
-
-        # 2. getnewaddress
-        deposit_addr = bridge.handle_rpc("getnewaddress", ["customer_deposit_1001"])
-        self.assertTrue(deposit_addr.startswith("btck1s"))
-
-        # Mine a block to deposit_addr to fund the exchange wallet
-        R_cb, P_cb = StealthKeyPair.generate_one_time_stealth_output(deposit_addr)
-        b1 = mine_block(dag,
-            parents=[dag.genesis_hash],
-            timestamp=1788912001.0,
-            nonce=1,
-            coinbase_output=(R_cb, P_cb)
-        )
-        dag.add_block(b1)
-        b1.reward_sats = 500 * SATK_PER_COIN  # Ensure sufficient test balance
-
-        # 3. sendtoaddress (Withdrawal)
-        user_wallet = StealthKeyPair().get_public_stealth_address()
-        txid = bridge.handle_rpc("sendtoaddress", [user_wallet, 250.0, "Customer withdrawal"])
-        self.assertIsInstance(txid, str)
-        self.assertEqual(len(txid), 64)
-
-        # 4. gettransaction
-        tx_detail = bridge.handle_rpc("gettransaction", [txid])
-        self.assertEqual(tx_detail["amount"], 250.0)
+    def test_retired_exchange_bridge_fails_closed(self):
+        bridge = ExchangeRPCAdapter(BlockDAG(network="simnet"))
+        for method, params in [("getblockchaininfo", []), ("getnewaddress", ["customer"]),
+                               ("sendtoaddress", [StealthKeyPair().get_public_stealth_address(), 1])]:
+            with self.subTest(method=method):
+                result = bridge.handle_rpc(method, params)
+                self.assertEqual(result["code"], -32000)
+                self.assertIn("disabled", result["error"])
+                self.assertNotIn("txid", result)
 
 
 if __name__ == "__main__":

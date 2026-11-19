@@ -1,0 +1,25 @@
+# Review-only, non-value testnet example. Not installed or enabled.
+# Initialize its private wallet once in isolation; omit --create for restarts.
+[Unit]
+Description=BTC-K isolated exchange wallet RPC candidate
+After=network-online.target
+
+[Service]
+Type=simple
+User=btck-wallet
+WorkingDirectory=/opt/btck-wallet-candidate
+Environment=PYTHONPATH=/opt/btck-wallet-candidate/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+StateDirectory=btck-exchange-wallet
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -m exchange_wallet.server --wallet /var/lib/btck-exchange-wallet/wallet.db --password-file /etc/btck-exchange-wallet/password --rpc-token-file /etc/btck-exchange-wallet/rpc-token --node-token-file /etc/btck-exchange-wallet/node-token --node-url http://127.0.0.1:17110/rpc --network testnet --min-confirmations 1 --fee-satk 10000 --port 17112
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/btck-exchange-wallet
+
+[Install]
+WantedBy=multi-user.target

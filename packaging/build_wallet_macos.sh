@@ -102,7 +102,7 @@ if xcrun -f lipo >/dev/null 2>&1; then
 else
   PACKAGE_NAME="BTC-K-Wallet-${VERSION}-portable-python3"
   ZIPAPP_ROOT="$BUILD_ROOT/zipapp"
-  mkdir -p "$BUILD_ROOT/package/$PACKAGE_NAME" "$ZIPAPP_ROOT/privacy" "$ZIPAPP_ROOT/tokenomics"
+  mkdir -p "$BUILD_ROOT/package/$PACKAGE_NAME" "$ZIPAPP_ROOT/privacy" "$ZIPAPP_ROOT/tokenomics" "$ZIPAPP_ROOT/node"
   install -m 0644 "$PROJECT_DIR/tools/btck_cli.py" "$ZIPAPP_ROOT/__main__.py"
   install -m 0644 "$PROJECT_DIR/src/privacy/__init__.py" "$ZIPAPP_ROOT/privacy/__init__.py"
   install -m 0644 "$PROJECT_DIR/src/privacy/wallet_engine.py" "$ZIPAPP_ROOT/privacy/wallet_engine.py"
@@ -113,6 +113,12 @@ else
   install -m 0644 "$PROJECT_DIR/src/tokenomics/__init__.py" "$ZIPAPP_ROOT/tokenomics/__init__.py"
   install -m 0644 "$PROJECT_DIR/src/tokenomics/emission_schedule.py" "$ZIPAPP_ROOT/tokenomics/emission_schedule.py"
   install -m 0644 "$PROJECT_DIR/src/tokenomics/canonical_daily_quotas.py" "$ZIPAPP_ROOT/tokenomics/canonical_daily_quotas.py"
+  install -m 0644 "$PROJECT_DIR/tools/wallet_payment_journal.py" "$ZIPAPP_ROOT/wallet_payment_journal.py"
+  install -m 0644 "$PROJECT_DIR/tools/wallet_node_connection.py" "$ZIPAPP_ROOT/wallet_node_connection.py"
+  install -m 0644 "$PROJECT_DIR/src/node/rpc_client.py" "$ZIPAPP_ROOT/node/rpc_client.py"
+  install -m 0644 "$PROJECT_DIR/src/node/rpc_pool.py" "$ZIPAPP_ROOT/node/rpc_pool.py"
+  # Namespace packages are not discovered inside zipimport on all supported Python versions.
+  touch "$ZIPAPP_ROOT/node/__init__.py"
   find "$ZIPAPP_ROOT" -exec touch -t 198001010000 {} +
   python3 -m zipapp "$ZIPAPP_ROOT" \
     --python '/usr/bin/env python3' \

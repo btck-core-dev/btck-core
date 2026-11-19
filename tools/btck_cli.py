@@ -20,6 +20,7 @@ import os
 import sys
 import time
 import zlib
+import uuid
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -130,6 +131,18 @@ class BroadcastStatusUnknown(CLIError):
 
 
 def rpc_call(args, method: str, params: dict | None = None):
+    from wallet_node_connection import configuration, WalletNodeSession
+    from node.rpc_client import RPCError
+    urls, files = configuration(args)
+    if urls:
+        name = getattr(args,'node_network',None) or os.getenv('BTCK_WALLET_NODE_NETWORK','mainnet')
+        if name not in APPROVED_NETWORKS:
+            raise CLIError('Choose an approved wallet node network')
+        try:
+            with WalletNodeSession(urls,files,APPROVED_NETWORKS[name],timeout=args.timeout) as session:
+                return session.call(method,params)
+        except RPCError as error:
+            raise CLIError(str(error)) from error
     payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode()
     headers = {"Content-Type": "application/json"}
     token = args.rpc_token or os.getenv("BTCK_RPC_TOKEN")
@@ -148,6 +161,28 @@ def rpc_call(args, method: str, params: dict | None = None):
 
 def broadcast_signed_package(args, package: dict) -> dict:
     """Submit only a network-bound signed package to the public relay."""
+    from wallet_node_connection import configuration, WalletNodeSession
+    from node.rpc_client import RPCError, RPCTransportError
+    urls, files = configuration(args)
+    if urls:
+        identity = validate_network_identity(package.get('network', {}))
+        tx = transaction_from_dict(package['transaction'])
+        if package.get('format') != 'btck-signed-transfer-v1':
+            raise CLIError('Expected a network-bound native signed package')
+        try:
+            with WalletNodeSession(urls, files, identity,
+                    timeout=float(getattr(args,'timeout',20)), require_relay=True) as session:
+                state = getattr(args, '_accepted_node_cursor', None)
+                if state is not None:
+                    session.bind(state)
+                result = session.call('submitTransaction', {'transaction':package['transaction']})
+        except (RPCTransportError, OSError) as error:
+            raise BroadcastStatusUnknown('Node submission result is unknown; retain the original signed transaction') from error
+        except (RPCError, ValueError, TypeError, KeyError) as error:
+            raise BroadcastStatusUnknown('Node response is uncertain; retain the original signed transaction') from error
+        if not isinstance(result,dict) or result.get('accepted') is not True or result.get('txid') != tx.txid:
+            raise BroadcastStatusUnknown('Node did not return a matching acceptance; retain the original signed transaction')
+        return result
     broadcast_url = str(getattr(args, "broadcast_url", DEFAULT_BROADCAST_URL))
     parsed = urlparse(broadcast_url)
     if parsed.scheme != "https" and not (
@@ -367,89 +402,106 @@ def _sync_cache_path(wallet: StealthWallet) -> Path | None:
     return Path(str(source) + ".sync.json") if source else None
 
 
-def _load_sync_cache(wallet: StealthWallet) -> dict:
-    path = _sync_cache_path(wallet)
-    password = getattr(wallet, "_unlock_password", None)
-    if path is None or password is None or not path.exists():
-        return {"next_height": 0, "anchor_hash": "", "network": None}
-    try:
-        envelope = read_json(str(path), "wallet sync cache")
-        private, public = decrypt_wallet_payload(envelope, password)
-        cache_format = public.get("format")
-        if cache_format not in {"btck-wallet-sync-cache-v1", "btck-wallet-sync-cache-v2"}:
-            raise ValueError("unsupported cache format")
-        if public.get("wallet_address") != wallet.address:
-            raise ValueError("cache belongs to a different wallet")
-        if cache_format == "btck-wallet-sync-cache-v2":
-            if private.get("utxos_codec") != "zlib-json-rows-v1":
-                raise ValueError("unsupported UTXO cache codec")
-            compressed = base64.b64decode(private.get("utxos_zlib_b64", ""), validate=True)
-            decompressor = zlib.decompressobj()
-            raw = decompressor.decompress(compressed, 512 * 1024 * 1024 + 1)
-            if len(raw) > 512 * 1024 * 1024 or decompressor.unconsumed_tail:
-                raise ValueError("UTXO cache exceeds the safe decoding limit")
-            raw += decompressor.flush()
-            rows = json.loads(raw.decode("utf-8"))
-            if not isinstance(rows, list) or len(rows) > 5_000_000:
-                raise ValueError("UTXO cache contains an invalid output list")
-            wallet.utxos = [
-                UTXO(
-                    txid=str(row[0]), vout=int(row[1]), amount_satk=int(row[2]),
-                    R_ephem_hex=str(row[3]), P_onetime_hex=str(row[4]),
-                    block_height=int(row[5]), is_coinbase=bool(row[6]),
-                    timelock_until_height=int(row[7]), kind=str(row[8]), spent=bool(row[9]),
-                )
-                for row in rows
-                if isinstance(row, list) and len(row) == 10
-            ]
-            if len(wallet.utxos) != len(rows):
-                raise ValueError("UTXO cache contains a malformed output row")
-        else:
-            wallet.utxos = [UTXO(**item) for item in private.get("utxos", [])]
-        state = {
-            "next_height": int(private.get("next_height", 0)),
-            "anchor_hash": str(private.get("anchor_hash", "")),
-            "network": private.get("network"),
-        }
-        undo=private.get('undo',[])
-        if not isinstance(undo,list) or len(undo)>2048:
-            raise ValueError('invalid encrypted reorganization history')
-        if undo:
-            state['_undo']=undo
-        return state
-    except (OSError, TypeError, ValueError, KeyError) as exc:
-        raise CLIError(f"Encrypted wallet sync cache is unreadable: {exc}") from exc
+def _sync_cache_matches(wallet):
+    path=_sync_cache_path(wallet)
+    expected=getattr(wallet,'_cache_generation',None)
+    if path is None:return True
+    if not path.exists():return expected is None
+    private,public=decrypt_wallet_payload(read_json(str(path),'wallet sync cache'),wallet._unlock_password)
+    return (public.get('wallet_address')==wallet.address
+            and hasattr(wallet,'_cache_generation') and private.get('generation')==expected)
 
+
+def _load_sync_cache(wallet: StealthWallet) -> dict:
+    from wallet_payment_journal import operation_lock
+    with operation_lock(wallet):
+        path = _sync_cache_path(wallet)
+        password = getattr(wallet, "_unlock_password", None)
+        if path is None or password is None or not path.exists():
+            return {"next_height": 0, "anchor_hash": "", "network": None}
+        try:
+            envelope = read_json(str(path), "wallet sync cache")
+            private, public = decrypt_wallet_payload(envelope, password)
+            cache_format = public.get("format")
+            if cache_format not in {"btck-wallet-sync-cache-v1", "btck-wallet-sync-cache-v2"}:
+                raise ValueError("unsupported cache format")
+            if public.get("wallet_address") != wallet.address:
+                raise ValueError("cache belongs to a different wallet")
+            if cache_format == "btck-wallet-sync-cache-v2":
+                if private.get("utxos_codec") != "zlib-json-rows-v1":
+                    raise ValueError("unsupported UTXO cache codec")
+                compressed = base64.b64decode(private.get("utxos_zlib_b64", ""), validate=True)
+                decompressor = zlib.decompressobj()
+                raw = decompressor.decompress(compressed, 512 * 1024 * 1024 + 1)
+                if len(raw) > 512 * 1024 * 1024 or decompressor.unconsumed_tail:
+                    raise ValueError("UTXO cache exceeds the safe decoding limit")
+                raw += decompressor.flush()
+                rows = json.loads(raw.decode("utf-8"))
+                if not isinstance(rows, list) or len(rows) > 5_000_000:
+                    raise ValueError("UTXO cache contains an invalid output list")
+                wallet.utxos = [
+                    UTXO(
+                        txid=str(row[0]), vout=int(row[1]), amount_satk=int(row[2]),
+                        R_ephem_hex=str(row[3]), P_onetime_hex=str(row[4]),
+                        block_height=int(row[5]), is_coinbase=bool(row[6]),
+                        timelock_until_height=int(row[7]), kind=str(row[8]), spent=bool(row[9]),
+                    )
+                    for row in rows
+                    if isinstance(row, list) and len(row) == 10
+                ]
+                if len(wallet.utxos) != len(rows):
+                    raise ValueError("UTXO cache contains a malformed output row")
+            else:
+                wallet.utxos = [UTXO(**item) for item in private.get("utxos", [])]
+            wallet._cache_generation=private.get('generation')
+            state = {
+                "next_height": int(private.get("next_height", 0)),
+                "anchor_hash": str(private.get("anchor_hash", "")),
+                "network": private.get("network"),
+            }
+            undo=private.get('undo',[])
+            if not isinstance(undo,list) or len(undo)>2048:
+                raise ValueError('invalid encrypted reorganization history')
+            if undo:
+                state['_undo']=undo
+            return state
+        except (OSError, TypeError, ValueError, KeyError) as exc:
+            raise CLIError(f"Encrypted wallet sync cache is unreadable: {exc}") from exc
 
 def _save_sync_cache(wallet: StealthWallet, state: dict) -> None:
-    path = _sync_cache_path(wallet)
-    password = getattr(wallet, "_unlock_password", None)
-    if path is None or password is None:
-        return
-    rows = [
-        [
-            utxo.txid, utxo.vout, utxo.amount_satk,
-            utxo.R_ephem_hex, utxo.P_onetime_hex, utxo.block_height,
-            utxo.is_coinbase, utxo.timelock_until_height, utxo.kind, utxo.spent,
+    from wallet_payment_journal import operation_lock
+    with operation_lock(wallet):
+        path = _sync_cache_path(wallet)
+        password = getattr(wallet, "_unlock_password", None)
+        if path is None or password is None:
+            return
+        if not _sync_cache_matches(wallet):
+            raise CLIError('Wallet cache changed in another session; synchronize before saving stale state')
+        generation=uuid.uuid4().hex
+        rows = [
+            [
+                utxo.txid, utxo.vout, utxo.amount_satk,
+                utxo.R_ephem_hex, utxo.P_onetime_hex, utxo.block_height,
+                utxo.is_coinbase, utxo.timelock_until_height, utxo.kind, utxo.spent,
+            ]
+            for utxo in wallet.utxos
         ]
-        for utxo in wallet.utxos
-    ]
-    compressed = zlib.compress(
-        json.dumps(rows, separators=(",", ":")).encode("utf-8"), level=6,
-    )
-    private = {
-        "next_height": int(state["next_height"]),
-        "anchor_hash": str(state["anchor_hash"]),
-        "network": state["network"],
-        "utxos_codec": "zlib-json-rows-v1",
-        "utxos_zlib_b64": base64.b64encode(compressed).decode("ascii"),
-        "undo": state.get('_undo',[]),
-    }
-    public = {"format": "btck-wallet-sync-cache-v2", "wallet_address": wallet.address}
-    envelope = encrypt_wallet_payload(private, public, password)
-    temporary = path.with_name(f"{path.name}.tmp-{os.getpid()}")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
+        compressed = zlib.compress(
+            json.dumps(rows, separators=(",", ":")).encode("utf-8"), level=6,
+        )
+        private = {
+            "next_height": int(state["next_height"]),
+            "anchor_hash": str(state["anchor_hash"]),
+            "network": state["network"],
+            "generation":generation,
+            "utxos_codec": "zlib-json-rows-v1",
+            "utxos_zlib_b64": base64.b64encode(compressed).decode("ascii"),
+            "undo": state.get('_undo',[]),
+        }
+        public = {"format": "btck-wallet-sync-cache-v2", "wallet_address": wallet.address}
+        envelope = encrypt_wallet_payload(private, public, password)
+        temporary = path.with_name(f"{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}")
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             restrict_private_path(temporary, descriptor=handle.fileno())
             json.dump(envelope, handle, separators=(",", ":"), sort_keys=True)
@@ -457,23 +509,30 @@ def _save_sync_cache(wallet: StealthWallet, state: dict) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
-
+        wallet._cache_generation=generation
+        if os.name != 'nt':
+            directory=os.open(path.parent,os.O_RDONLY)
+            try:os.fsync(directory)
+            finally:os.close(directory)
+        # Failed/partial temporary files are retained, never silently erased.
 
 def persist_current_wallet_state(wallet: StealthWallet) -> None:
-    """Persist in-memory spent flags without advancing the chain cursor."""
-    current_utxos = wallet.utxos
-    try:
-        state = _load_sync_cache(wallet)
-    finally:
-        wallet.utxos = current_utxos
-    if state.get("network") is not None:
-        _save_sync_cache(wallet, state)
-
+    from wallet_payment_journal import operation_lock
+    with operation_lock(wallet):
+        """Persist in-memory spent flags without advancing the chain cursor."""
+        if not _sync_cache_matches(wallet):
+            raise CLIError('Wallet cache changed in another session; stale in-memory state cannot overwrite it')
+        current_utxos = wallet.utxos
+        try:
+            state = _load_sync_cache(wallet)
+        finally:
+            wallet.utxos = current_utxos
+        if state.get("network") is not None:
+            _save_sync_cache(wallet, state)
 
 def _fetch_sync_page(args, state: dict) -> dict:
+    if getattr(args, '_node_session', None) is not None:
+        return _fetch_sync_page_remote(args,state)
     cache=getattr(args,'public_ledger_cache',None)
     tip=getattr(args,'verified_sync_tip',None)
     limit=int(getattr(args,'sync_page_size',250))
@@ -496,6 +555,16 @@ def _fetch_sync_page(args, state: dict) -> dict:
 
 
 def _fetch_sync_page_remote(args, state: dict) -> dict:
+    session = getattr(args, '_node_session', None)
+    if session is not None:
+        from node.rpc_client import RPCError
+        try:
+            session.bind(state)
+            return session.call('getWalletSyncPage', {'from_height':int(state['next_height']),
+                'anchor_hash':str(state['anchor_hash']),
+                'limit':int(getattr(args,'sync_page_size',250)), 'unspent_only':False})
+        except RPCError as error:
+            raise CLIError(str(error)) from error
     sync_url = str(getattr(args, "sync_url", DEFAULT_SYNC_URL))
     parsed = urlparse(sync_url)
     if parsed.scheme != "https" and not (
@@ -526,6 +595,18 @@ def _fetch_sync_page_remote(args, state: dict) -> dict:
 
 def fetch_wallet_tip(url: str = DEFAULT_TIP_URL, timeout: float = 5.0) -> dict:
     """Fetch and authenticate the edge-cached public chain cursor."""
+    from wallet_node_connection import configuration, WalletNodeSession
+    from node.rpc_client import RPCError
+    urls, files = configuration()
+    if urls and url == DEFAULT_TIP_URL:
+        name = os.getenv('BTCK_WALLET_NODE_NETWORK','mainnet')
+        if name not in APPROVED_NETWORKS:
+            raise CLIError('Choose an approved wallet node network')
+        try:
+            with WalletNodeSession(urls,files,APPROVED_NETWORKS[name],timeout=timeout) as session:
+                return session.tip()
+        except RPCError as error:
+            raise CLIError(str(error)) from error
     parsed = urlparse(str(url))
     if parsed.scheme != "https" and not (
         parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
@@ -602,10 +683,34 @@ def _checkpoint_scan_state(args, wallet, state, *, private_changed=False, force=
         wallet._live_sync_dirty = False
 
 
-def scan_wallet(args, wallet: StealthWallet, progress_callback=None, *,
+def scan_wallet(args, wallet: StealthWallet, progress_callback=None, **options):
+    from wallet_payment_journal import operation_lock
+    with operation_lock(wallet):
+        from wallet_node_connection import configuration, WalletNodeSession
+        from node.rpc_client import RPCError
+        urls, files = configuration(args)
+        if not urls:
+            return _scan_wallet_history(args, wallet, progress_callback, **options)
+        name = getattr(args, 'node_network', None) or os.getenv('BTCK_WALLET_NODE_NETWORK','mainnet')
+        if name not in APPROVED_NETWORKS:
+            raise CLIError('Choose an approved wallet node network')
+        identity = APPROVED_NETWORKS[name]
+        try:
+            with WalletNodeSession(urls, files, identity, timeout=float(getattr(args,'timeout',20))) as session:
+                args._node_session = session
+                return _scan_wallet_history(args, wallet, progress_callback, **options)
+        except RPCError as error:
+            raise CLIError(str(error)) from error
+        finally:
+            args._node_session = None
+
+def _scan_wallet_history(args, wallet: StealthWallet, progress_callback=None, *,
                 allow_full_rescan=True, max_pages=None):
     live_session = getattr(args, 'live_session_cache', False)
     state = getattr(wallet, '_live_sync_state', None) if live_session else None
+    if state is not None and not _sync_cache_matches(wallet):
+        state=None
+        wallet._live_sync_state=None
     if state is None:
         state = _load_sync_cache(wallet)
         if live_session:
@@ -643,6 +748,11 @@ def scan_wallet(args, wallet: StealthWallet, progress_callback=None, *,
                 if cursor_changed and state.get('_undo') and rewinds<32:
                     state=_rewind_wallet_suffix(state,utxo_map)
                     wallet.utxos=list(utxo_map.values())
+                    from wallet_payment_journal import PaymentJournal
+                    if PaymentJournal.exists(wallet):
+                        with PaymentJournal(wallet) as journal:
+                            journal.rewind(state['next_height'])
+                            journal.mask_pending()
                     shared=getattr(args,'public_ledger_cache',None)
                     if shared is not None:
                         shared.discard_from(state['next_height'])
@@ -659,6 +769,9 @@ def scan_wallet(args, wallet: StealthWallet, progress_callback=None, *,
                     if not allow_full_rescan:
                         raise CLIError('Checkpoint needs operator recovery; full rescan is disabled') from exc
                     print("Chain cursor changed; safely resyncing from genesis...", file=sys.stderr, flush=True)
+                    from wallet_payment_journal import PaymentJournal
+                    if PaymentJournal.exists(wallet):
+                        with PaymentJournal(wallet) as journal:journal.rewind(0)
                     wallet.utxos = []
                     utxo_map = {}
                     state = {"next_height": 0, "anchor_hash": "", "network": None}
@@ -704,11 +817,6 @@ def scan_wallet(args, wallet: StealthWallet, progress_callback=None, *,
                     raise CLIError("Wallet sync endpoint returned an invalid block hash")
                 change={'height':expected_height,'hash':block_hash,'previous_hash':previous_hash,
                         'created':[],'spent':[]}
-                for item in block.get("spent", []):
-                    removed=utxo_map.pop((str(item["txid"]), int(item["vout"])), None)
-                    if removed is not None:
-                        change['spent'].append(asdict(removed))
-                        private_changed = True
                 for output in block.get("created", []):
                     outpoint = (str(output["txid"]), int(output.get("vout", 0)))
                     if outpoint not in owned_map or outpoint in utxo_map:
@@ -725,6 +833,12 @@ def scan_wallet(args, wallet: StealthWallet, progress_callback=None, *,
                     )
                     change['created'].append(list(outpoint))
                     private_changed = True
+                created_here = {tuple(point) for point in change['created']}
+                for item in block.get("spent", []):
+                    removed=utxo_map.pop((str(item["txid"]), int(item["vout"])), None)
+                    if removed is not None and (removed.txid,removed.vout) not in created_here:
+                        change['spent'].append(asdict(removed))
+                        private_changed = True
                 undo.append(change)
                 if len(undo)>2048:
                     del undo[0]
@@ -743,7 +857,13 @@ def scan_wallet(args, wallet: StealthWallet, progress_callback=None, *,
                 "network": network,
                 "_undo":undo,
             }
+            from wallet_payment_journal import PaymentJournal
+            if PaymentJournal.exists(wallet):
+                with PaymentJournal(wallet) as journal:
+                    journal.observe(page)
+                    journal.mask_pending()
             _checkpoint_scan_state(args,wallet,state,private_changed=private_changed)
+            args._accepted_node_cursor = dict(state)
             tip_height = int(page["tip_height"])
             completed = min(state["next_height"], tip_height + 1)
             percent = 100.0 if tip_height < 0 else completed * 100.0 / (tip_height + 1)
@@ -954,44 +1074,88 @@ def cmd_balance(args):
     print("Display unit only; 1 BTC-K = 100,000,000 SatK.")
 
 
+def send_wallet_payment(args,wallet,destination,amount,fee,height,network,*,request_id=None):
+    from wallet_payment_journal import PaymentJournal,operation_lock,PaymentHeld
+    request_id = uuid.uuid4().hex if request_id is None else request_id
+    policy = {'destination':destination,'amount_satk':amount,'fee_satk':fee,
+              'network':validate_network_identity(network)}
+    try:
+        with operation_lock(wallet),PaymentJournal(wallet,create=True) as journal:
+            previous_spent=[u.spent for u in wallet.utxos]
+            def prepare():
+                if not _sync_cache_matches(wallet):
+                    raise CLIError('Wallet state changed in another session; synchronize before signing')
+                return make_signed_package(wallet.create_and_sign_transfer(destination,amount,fee,
+                    current_height=height),network)
+            try:
+                record=journal.prepare(request_id,policy,prepare)
+            except BaseException:
+                for u,prior in zip(wallet.utxos,previous_spent):u.spent=prior
+                raise
+            if record['status']=='confirmed':
+                return {'accepted':True,'txid':record['txid'],'status':'confirmed','request_id':request_id}
+            journal.mask_pending()
+            # Exact signed bytes, business identity and reservation are durable
+            # before either this marker or the first network write.
+            journal.attempt(record)
+            try:
+                result=broadcast_signed_package(args,record['package'])
+                if not isinstance(result,dict) or result.get('accepted') is not True or result.get('txid')!=record['txid']:
+                    raise ValueError('Unmatched payment acknowledgement')
+                persist_current_wallet_state(wallet)
+                return {**result,'request_id':request_id}
+            except Exception as error:
+                raise BroadcastStatusUnknown('Payment '+request_id+' / '+record['txid']+
+                    ' remains pending; retry this SAME saved request without signing again') from error
+    except PaymentHeld as error:
+        raise CLIError(str(error)) from error
+
+
 def cmd_transfer(args):
+    from wallet_payment_journal import operation_lock
     if args.offline:
-        raise CLIError("Legacy --offline is disabled; use export-watch, prepare, sign and broadcast")
-    wallet = load_wallet(args.wallet, args)
-    snapshot, network = scan_wallet(args, wallet)
-    tx = wallet.create_and_sign_transfer(
-        recipient_stealth_addr=args.to,
-        amount_satk=amount_to_satk(args.amount),
-        fee_satk=amount_to_satk(args.fee),
-        current_height=int(snapshot["selected_height"]),
-    )
-    package = make_signed_package(tx, network)
-    try:
-        result = broadcast_signed_package(args, package)
-    except BroadcastStatusUnknown:
-        # The relay could have accepted the transaction before its response
-        # was lost. Preserve the selected-input state so a retry cannot create
-        # an accidental duplicate payment; the next sync resolves the status.
-        try:
-            persist_current_wallet_state(wallet)
-        except Exception as exc:
-            print(
-                f"WARNING: broadcast status and local cache update are both unknown: {exc}",
-                file=sys.stderr,
-            )
-        raise
-    if not result.get("accepted"):
-        raise CLIError("Node did not accept the transaction")
-    print(f"Accepted by node: {result['txid']}")
-    print(f"Status: {result['status']}")
-    print(f"Fee: {result.get('fee_satk', 0)} SatK")
-    try:
-        persist_current_wallet_state(wallet)
-    except Exception as exc:
-        print(
-            f"WARNING: transaction was accepted, but the local sync cache could not be updated: {exc}",
-            file=sys.stderr,
-        )
+        raise CLIError('Legacy --offline is disabled; use export-watch, prepare, sign and broadcast')
+    wallet=load_wallet(args.wallet,args)
+    with operation_lock(wallet):
+        snapshot,network=scan_wallet(args,wallet)
+        result=send_wallet_payment(args,wallet,args.to,amount_to_satk(args.amount),amount_to_satk(args.fee),
+            int(snapshot['selected_height']),network,request_id=getattr(args,'request_id',None))
+    print('Payment request: '+result['request_id'])
+    print('Transaction: '+result['txid'])
+    print('Status: '+result['status'])
+
+
+def retry_wallet_payment(args,wallet,request_id,height,network):
+    from wallet_payment_journal import operation_lock,PaymentJournal
+    with operation_lock(wallet),PaymentJournal(wallet) as journal:
+        record=journal.get(request_id)
+        if record is None:raise CLIError('Unknown saved payment request ID')
+        policy=record['policy']
+        return send_wallet_payment(args,wallet,policy['destination'],policy['amount_satk'],policy['fee_satk'],
+            height,network,request_id=request_id)
+
+
+def cmd_backup_payments(args):
+    from wallet_payment_journal import operation_lock,PaymentJournal
+    wallet=load_wallet(args.wallet,args)
+    with operation_lock(wallet),PaymentJournal(wallet) as journal:journal.backup(args.out)
+    print('Consistent encrypted payment-journal backup created; retain it with the encrypted wallet backup.')
+
+
+def cmd_retry_transfer(args):
+    from wallet_payment_journal import operation_lock,PaymentJournal
+    wallet=load_wallet(args.wallet,args)
+    with operation_lock(wallet):
+        with PaymentJournal(wallet) as journal:
+            record=journal.get(args.request_id)
+            if record is None:raise CLIError('Unknown saved payment request ID')
+        snapshot,network=scan_wallet(args,wallet)
+        policy=record['policy']
+        result=send_wallet_payment(args,wallet,policy['destination'],policy['amount_satk'],policy['fee_satk'],
+            snapshot['selected_height'],network,request_id=args.request_id)
+    print(json.dumps(result,indent=2))
+
+
 
 
 def cmd_migrate_encrypt(args):
@@ -1161,6 +1325,9 @@ def cmd_status(args):
 def build_parser():
     parser = argparse.ArgumentParser(description="BTC-K node-backed wallet CLI")
     parser.add_argument("--version", action="version", version=f"BTC-K Wallet {WALLET_VERSION}")
+    parser.add_argument("--node-url", action="append", help="Replaceable loopback/tunnel node; repeat for failover")
+    parser.add_argument("--node-token-file", action="append", help="Private token file per node, in URL order")
+    parser.add_argument("--node-network", choices=tuple(APPROVED_NETWORKS), default=None)
     parser.add_argument("--rpc-url", default=os.getenv("BTCK_RPC_URL", "http://127.0.0.1:16110/rpc"))
     parser.add_argument(
         "--broadcast-url",
@@ -1244,12 +1411,23 @@ def build_parser():
 
     transfer = commands.add_parser("transfer", help="Create, sign and submit a transfer")
     transfer.add_argument("wallet")
+    transfer.add_argument("--request-id", help="Stable payment business ID; reuse to retry original signed bytes")
     transfer.add_argument("--to", required=True)
     transfer.add_argument("--amount", required=True, help="BTC-K decimal amount")
     transfer.add_argument("--fee", default="0.0001", help="BTC-K decimal fee")
     transfer.add_argument("--offline", action="store_true", help="Save without broadcasting")
     transfer.add_argument("--out")
     transfer.set_defaults(func=cmd_transfer)
+
+    backup=commands.add_parser('backup-payments',help='Create a consistent encrypted payment-journal backup')
+    backup.add_argument('wallet')
+    backup.add_argument('--out',required=True)
+    backup.set_defaults(func=cmd_backup_payments)
+
+    retry=commands.add_parser('retry-transfer',help='Retry the saved original signed payment; never re-sign')
+    retry.add_argument('wallet')
+    retry.add_argument('--request-id',required=True)
+    retry.set_defaults(func=cmd_retry_transfer)
 
     migrate = commands.add_parser("migrate-encrypt", help="Create an encrypted copy of a legacy plaintext wallet")
     migrate.add_argument("wallet")
@@ -1287,10 +1465,11 @@ def build_parser():
 
 
 def main():
+    from wallet_payment_journal import PaymentHeld
     args = build_parser().parse_args()
     try:
         args.func(args)
-    except (CLIError, ValueError, KeyError) as exc:
+    except (CLIError, ValueError, KeyError, OSError, PaymentHeld) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1)
 

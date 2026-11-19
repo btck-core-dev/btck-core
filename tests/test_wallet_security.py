@@ -359,6 +359,7 @@ class TestWalletEncryption(unittest.TestCase):
 class TestOfflineWalletFlow(unittest.TestCase):
     def test_wallet_sync_reports_page_progress_to_graphical_clients(self):
         wallet = MagicMock()
+        wallet._source_path = None
         wallet.utxos = []
         network = {**DEVNET_IDENTITY, "name": "devnet"}
         pages = [
@@ -392,24 +393,15 @@ class TestOfflineWalletFlow(unittest.TestCase):
         self.assertTrue(all("tracked_satk" in item for item in progress))
         self.assertTrue(all("spendable_satk" in item for item in progress))
 
-    def test_cli_transfer_preserves_spent_state_when_broadcast_status_is_unknown(self):
-        wallet = MagicMock()
-        wallet.create_and_sign_transfer.return_value = MagicMock()
-        args = SimpleNamespace(
-            offline=False, wallet="wallet.json", to="recipient", amount="1",
-            fee="0.0001",
-        )
-        snapshot = {"selected_height": 100}
-        network = {**DEVNET_IDENTITY, "name": "devnet"}
-        with patch.object(btck_cli, "load_wallet", return_value=wallet), patch.object(
-            btck_cli, "scan_wallet", return_value=(snapshot, network),
-        ), patch.object(btck_cli, "make_signed_package", return_value={}), patch.object(
-            btck_cli, "broadcast_signed_package",
-            side_effect=btck_cli.BroadcastStatusUnknown("status is unknown"),
-        ), patch.object(btck_cli, "persist_current_wallet_state") as persist:
-            with self.assertRaises(btck_cli.BroadcastStatusUnknown):
-                btck_cli.cmd_transfer(args)
-        persist.assert_called_once_with(wallet)
+    def test_cli_transfer_delegates_to_the_shared_durable_payment_path(self):
+        wallet=StealthWallet.generate()
+        args=SimpleNamespace(offline=False,wallet='wallet.json',to='recipient',amount='1',fee='0.0001',request_id='same-id')
+        network={**DEVNET_IDENTITY,'name':'devnet'}
+        with patch.object(btck_cli,'load_wallet',return_value=wallet),patch.object(btck_cli,'scan_wallet',
+                return_value=({'selected_height':100},network)),patch.object(btck_cli,'send_wallet_payment',
+                side_effect=btck_cli.BroadcastStatusUnknown('same saved request')) as send:
+            with self.assertRaises(btck_cli.BroadcastStatusUnknown):btck_cli.cmd_transfer(args)
+        self.assertEqual(send.call_args.kwargs['request_id'],'same-id')
 
     def test_broadcast_distinguishes_explicit_rejection_from_unknown_status(self):
         args = SimpleNamespace(broadcast_url="https://wallet.example/broadcast", timeout=1.0)
@@ -440,6 +432,7 @@ class TestOfflineWalletFlow(unittest.TestCase):
 
     def test_wallet_scans_refuse_wrong_consensus_before_requesting_utxos(self):
         wallet = MagicMock()
+        wallet._source_path = None
         bad_page = {
             "format": "btck-wallet-sync-v1",
             "network": {**DEVNET_IDENTITY, "name": "devnet", "consensus_fingerprint": "00" * 32},

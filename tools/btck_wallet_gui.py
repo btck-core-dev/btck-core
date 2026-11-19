@@ -412,6 +412,8 @@ class WalletApp(tk.Tk):
         self.receive_button.pack(side="left", padx=9)
         self.sync_button = self._button(actions, "SYNC LEDGER", self.sync_wallet)
         self.sync_button.pack(side="left")
+        self.retry_button=self._button(actions,'RETRY SAVED',self.retry_saved_payment)
+        self.retry_button.pack(side='left',padx=(8,0))
 
         sync_border, sync_panel = self._panel(content, bg="#091522")
         sync_border.pack(fill="x", pady=(12, 0))
@@ -534,6 +536,8 @@ class WalletApp(tk.Tk):
         state = "normal" if self.wallet and not self.busy else "disabled"
         self.sync_button.configure(state=state)
         self.send_button.configure(state=state if self.height >= 0 else "disabled")
+        if hasattr(self,'retry_button'):
+            self.retry_button.configure(state=state if self.height>=0 else 'disabled')
         self.receive_button.configure(state=state)
         self.copy_button.configure(state=state)
         self.lock_button.configure(state=state)
@@ -1083,6 +1087,8 @@ class WalletApp(tk.Tk):
                     timeout=20.0,
                     live_session_cache=True,
                 )
+                from wallet_node_connection import configuration
+                configured_urls, _ = configuration(args)
                 # Shared cache receives public pages only; each wallet retains
                 # separate encrypted ownership/UTXO state and local scanning.
                 try:
@@ -1093,9 +1099,10 @@ class WalletApp(tk.Tk):
                     # live delta, not every resumed initial download.
                     if int(args.verified_sync_tip['tip_height'])-self.cache_height>1000:
                         args.sync_workers=max(1,min(8,(os.cpu_count() or 2)-1))
-                    args.public_ledger_cache=PublicLedgerCache(
-                        Path.home()/'.btck'/'public-ledger.sqlite3',args.sync_url,
-                        args.verified_sync_tip['network'])
+                    if not configured_urls:
+                        args.public_ledger_cache=PublicLedgerCache(
+                            Path.home()/'.btck'/'public-ledger.sqlite3',args.sync_url,
+                            args.verified_sync_tip['network'])
                 except Exception as cache_error:
                     # A cache or old tip endpoint must not destroy useful
                     # historical scanning. Fresh-tip verification below still
@@ -1255,18 +1262,10 @@ class WalletApp(tk.Tk):
 
         def work():
             try:
-                tx = wallet.create_and_sign_transfer(recipient, amount_satk, fee_satk, current_height=self.height)
-                package = btck_cli.make_signed_package(tx, self.network)
-                args = SimpleNamespace(broadcast_url=btck_cli.DEFAULT_BROADCAST_URL, timeout=20.0)
-                result = btck_cli.broadcast_signed_package(args, package)
+                args = SimpleNamespace(broadcast_url=btck_cli.DEFAULT_BROADCAST_URL,timeout=20.0)
+                args._accepted_node_cursor={'next_height':self.height+1,'anchor_hash':self.ledger_tip_hash}
+                result=btck_cli.send_wallet_payment(args,wallet,recipient,amount_satk,fee_satk,self.height,self.network)
                 cache_warning = ""
-                try:
-                    btck_cli.persist_current_wallet_state(wallet)
-                except Exception as exc:
-                    # Broadcast acceptance is irreversible. Never report an
-                    # accepted transfer as failed merely because local cache
-                    # persistence failed; force a resync before another send.
-                    cache_warning = str(exc)
                 self._post_ui(
                     lambda: self._send_finished(
                         result, amount_satk, fee_satk, cache_warning,
@@ -1277,10 +1276,6 @@ class WalletApp(tk.Tk):
                 # was lost. Keep the selected inputs marked spent until a full
                 # sync resolves their on-chain/mempool state.
                 cache_warning = ""
-                try:
-                    btck_cli.persist_current_wallet_state(wallet)
-                except Exception as cache_exc:
-                    cache_warning = str(cache_exc)
                 self._post_ui(
                     lambda error=exc, warning=cache_warning: self._send_uncertain(
                         error, warning,
@@ -1292,6 +1287,39 @@ class WalletApp(tk.Tk):
                 self._post_ui(lambda error=exc: self._operation_failed("Transaction failed", error))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def retry_saved_payment(self):
+        if not self.wallet or self.network is None or self.height<0 or self.busy:
+            return
+        from wallet_payment_journal import PaymentJournal,operation_lock
+        wallet=self.wallet
+        try:
+            with operation_lock(wallet),PaymentJournal(wallet) as journal:
+                pending=journal.pending()
+            if not pending:
+                messagebox.showinfo('Saved payments','No unresolved signed payment.',parent=self)
+                return
+            record=pending[0]
+        except Exception as error:
+            self._operation_failed('Saved payment unavailable',error)
+            return
+        policy=record['policy']
+        if not messagebox.askyesno('Retry saved payment',
+                'Resubmit the original signed transaction? No new payment will be signed.\n\n'
+                +'Request: '+record['request_id']+'\nTXID: '+record['txid']+'\nRecipient: '
+                +policy['destination'],parent=self):return
+        self._set_busy(True,'Resubmitting saved original transaction…')
+        def work():
+            try:
+                args=SimpleNamespace(broadcast_url=btck_cli.DEFAULT_BROADCAST_URL,timeout=20.0)
+                args._accepted_node_cursor={'next_height':self.height+1,'anchor_hash':self.ledger_tip_hash}
+                result=btck_cli.retry_wallet_payment(args,wallet,record['request_id'],self.height,self.network)
+                self._post_ui(lambda:self._send_finished(result,policy['amount_satk'],policy['fee_satk']))
+            except btck_cli.BroadcastStatusUnknown as error:
+                self._post_ui(lambda value=error:self._send_uncertain(value))
+            except Exception as error:
+                self._post_ui(lambda value=error:self._operation_failed('Saved retry held',value))
+        threading.Thread(target=work,daemon=True).start()
 
     def _send_finished(
         self, result: dict, amount_satk: int, fee_satk: int, cache_warning: str = ""
@@ -1331,7 +1359,7 @@ class WalletApp(tk.Tk):
         messagebox.showwarning(
             "Broadcast Status Unknown",
             "The relay response was not received. The transaction may already have been accepted.\n\n"
-            "Do not send it again. Synchronize this wallet to confirm its status first.",
+            "Do not create another payment. Synchronize, then use RETRY SAVED to resubmit the stored original transaction.",
             parent=self,
         )
 

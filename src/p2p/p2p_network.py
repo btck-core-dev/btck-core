@@ -35,6 +35,9 @@ MAX_MESSAGE_BYTES = 2 * 1024 * 1024  # 2MB anti-DoS limit
 INITIAL_PEER_SCORE = 100
 MIN_VALID_PEER_SCORE = 20
 MAX_PEERS = 128
+MAX_TX_BYTES = 128 * 1024
+MAX_TX_INVENTORY = 64
+MAX_TX_REQUESTS = 16
 MAX_ORPHANS = 1000
 MAX_ORPHAN_BYTES = 32 * 1024 * 1024
 MAX_INV_BLOCKS = 500
@@ -52,6 +55,13 @@ class PeerConnection:
         self.peer_addr = peer_addr
         self.network_magic = network_magic
         self.remote_blue_score = 0
+        self.tx_relay = False
+        self.tx_requested = {}
+        self.tx_inventory_tokens = 128.0
+        self.tx_inventory_time = time.monotonic()
+        self.tx_send_tokens = 16.0
+        self.tx_send_time = time.monotonic()
+        self.tx_inventory_cursor = 0
         self.handshake_complete = False
         self.connected_at = time.time()
         self.score = INITIAL_PEER_SCORE
@@ -95,6 +105,9 @@ class P2PNetwork:
         p2p_port: int = 16111,
         seed_peers: Optional[List[str]] = None,
         block_acceptor: Optional[Callable[[DAGBlock], bool]] = None,
+        transaction_acceptor: Optional[Callable] = None,
+        transaction_getter: Optional[Callable] = None,
+        transaction_inventory: Optional[Callable] = None,
     ):
         self.dag = dag
         self.network = dag.network
@@ -103,6 +116,9 @@ class P2PNetwork:
         self.p2p_port = p2p_port
         self.seed_peers = seed_peers or []
         self.block_acceptor = block_acceptor or self.dag.add_block
+        self.transaction_acceptor=transaction_acceptor
+        self.transaction_getter=transaction_getter
+        self.transaction_inventory=transaction_inventory
         self.peers: Dict[str, PeerConnection] = {}
         # Ban by host, not ephemeral source port.  Otherwise reconnecting from
         # a new port bypasses the penalty immediately.
@@ -151,6 +167,8 @@ class P2PNetwork:
 
     async def start(self):
         self.running = True
+        if self.transaction_inventory is not None:
+            self._tasks.append(asyncio.create_task(self._transaction_inventory_loop()))
         self.server = await asyncio.start_server(
             self._handle_incoming, self.p2p_host, self.p2p_port, limit=MAX_MESSAGE_BYTES + 1
         )
@@ -182,6 +200,7 @@ class P2PNetwork:
                 "genesis_hash": self.dag.genesis_hash,
                 "blue_score": local_tip.blue_score,
                 "version": P2P_PROTOCOL_VERSION,
+                "tx_relay": self.transaction_acceptor is not None,
             })
             
             t = asyncio.create_task(self._peer_listen_loop(peer))
@@ -287,6 +306,7 @@ class P2PNetwork:
 
             peer.remote_blue_score = payload.get("blue_score", 0)
             peer.handshake_complete = True
+            peer.tx_relay = payload.get("tx_relay") is True
             logger.info(f"✓ Peer {peer.peer_addr} handshake verified. Remote blue score: {peer.remote_blue_score}")
             
             # Reciprocate handshake ack
@@ -298,12 +318,14 @@ class P2PNetwork:
                 "genesis_hash": self.dag.genesis_hash,
                 "blue_score": local_tip.blue_score,
                 "version": P2P_PROTOCOL_VERSION,
+                "tx_relay": self.transaction_acceptor is not None,
             })
 
             # Check if remote peer is ahead: trigger Initial Block Download (IBD)
             if peer.remote_blue_score > local_tip.blue_score:
                 await self._begin_history_sync(peer)
             await self._resume_orphan_dependencies(peer)
+            await self._announce_transaction_inventory(peer)
 
         elif m_type == "HANDSHAKE_ACK":
             if (
@@ -318,6 +340,7 @@ class P2PNetwork:
                 return
             peer.remote_blue_score = payload.get("blue_score", 0)
             peer.handshake_complete = True
+            peer.tx_relay = payload.get("tx_relay") is True
             logger.info(f"✓ Peer {peer.peer_addr} acknowledged handshake.")
 
             # Trigger IBD if remote peer has higher blue score
@@ -325,6 +348,58 @@ class P2PNetwork:
             if peer.remote_blue_score > local_tip.blue_score:
                 await self._begin_history_sync(peer)
             await self._resume_orphan_dependencies(peer)
+            await self._announce_transaction_inventory(peer)
+
+        elif m_type in {'TX_INV','GET_TX','TX'}:
+            if not peer.tx_relay or self.transaction_acceptor is None or self.transaction_getter is None:
+                return
+            now=time.monotonic()
+            peer.tx_requested={h:deadline for h,deadline in peer.tx_requested.items() if deadline>now}
+            if not isinstance(payload,dict):
+                peer.adjust_score(-25);return
+            if m_type=='TX_INV':
+                if peer.ibd_pending or peer.ibd_waiting_page or peer.requested_blocks:return
+                hashes=payload.get('txids')
+                if (not isinstance(hashes,list) or not 1<=len(hashes)<=MAX_TX_INVENTORY
+                        or any(not isinstance(h,str) or len(h)!=64 or any(c not in '0123456789abcdef' for c in h) for h in hashes)):
+                    peer.adjust_score(-25);return
+                peer.tx_inventory_tokens=min(128.0,peer.tx_inventory_tokens+2*(now-peer.tx_inventory_time))
+                peer.tx_inventory_time=now
+                if len(hashes)>peer.tx_inventory_tokens:return
+                peer.tx_inventory_tokens-=len(hashes)
+                for txid in dict.fromkeys(hashes):
+                    if len(peer.tx_requested)>=MAX_TX_REQUESTS:break
+                    if self.transaction_getter(txid) is None and txid not in peer.tx_requested:
+                        peer.tx_requested[txid]=now+30
+                        await peer.send_msg('GET_TX',{'txid':txid})
+            elif m_type=='GET_TX':
+                peer.tx_send_tokens=min(16.0,peer.tx_send_tokens+2*(now-peer.tx_send_time))
+                peer.tx_send_time=now
+                if peer.tx_send_tokens<1:return
+                peer.tx_send_tokens-=1
+                txid=payload.get('txid')
+                if not isinstance(txid,str) or len(txid)!=64:
+                    peer.adjust_score(-25);return
+                tx=self.transaction_getter(txid)
+                if tx is not None:
+                    await asyncio.wait_for(peer.send_msg('TX',{'transaction':transaction_to_dict(tx)}),2)
+            else:
+                raw=payload.get('transaction')
+                if not isinstance(raw,dict) or len(json.dumps(raw))>MAX_TX_BYTES:
+                    peer.adjust_score(-25);return
+                txid=raw.get('txid')
+                if not isinstance(txid,str) or txid not in peer.tx_requested:
+                    peer.adjust_score(-10);return
+                peer.tx_requested.pop(txid,None)
+                try:
+                    if not isinstance(raw.get('inputs'),list) or not 1<=len(raw['inputs'])<=100 or not isinstance(raw.get('outputs'),list) or not 1<=len(raw['outputs'])<=100:
+                        raise ValueError('Transaction input/output limit')
+                    tx=transaction_from_dict(raw)
+                    result=await self.transaction_acceptor(tx)
+                    if result.get('accepted') and result.get('status')=='mempool':
+                        await self.broadcast_transaction(tx.txid,exclude_peer=peer.peer_addr)
+                except (ValueError,KeyError,TypeError,OverflowError):
+                    peer.adjust_score(-20)
 
         elif m_type == "GET_BLOCKS":
             # Initial block download locator resolution
@@ -759,6 +834,32 @@ class P2PNetwork:
                     await peer.send_msg("INV", {"blocks": [block_hash]})
                 except Exception:
                     pass
+
+    async def _announce_transaction_inventory(self, peer):
+        if not peer.handshake_complete or not peer.tx_relay or self.transaction_inventory is None:return
+        hashes=list(self.transaction_inventory())[:1000]
+        if not hashes:return
+        start=peer.tx_inventory_cursor%len(hashes)
+        ordered=hashes[start:]+hashes[:start]
+        batch=ordered[:MAX_TX_REQUESTS]
+        peer.tx_inventory_cursor=(start+len(batch))%len(hashes)
+        try:await asyncio.wait_for(peer.send_msg('TX_INV',{'txids':batch}),2)
+        except Exception:pass
+
+    async def _transaction_inventory_loop(self):
+        while self.running:
+            await asyncio.sleep(15)
+            await asyncio.gather(*(self._announce_transaction_inventory(peer) for peer in list(self.peers.values())))
+
+    async def broadcast_transaction(self, txid, exclude_peer=None):
+        if not isinstance(txid,str) or len(txid)!=64:return 0
+        async def announce(peer):
+            try:
+                await asyncio.wait_for(peer.send_msg('TX_INV',{'txids':[txid]}),2)
+                return 1
+            except Exception:return 0
+        peers=[p for p in list(self.peers.values()) if p.handshake_complete and p.tx_relay and p.peer_addr!=exclude_peer and not p.banned]
+        return sum(await asyncio.gather(*(announce(peer) for peer in peers))) if peers else 0
 
     async def stop(self):
         self.running = False

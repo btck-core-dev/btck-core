@@ -256,6 +256,7 @@ class ManagedSyncNetwork(StandbySyncNetwork):
                 'consensus_fingerprint': self.network.consensus_fingerprint,
                 'genesis_hash': self.dag.genesis_hash, 'blue_score': tip.blue_score,
                 'version': P2P_PROTOCOL_VERSION,
+                'tx_relay': self.transaction_acceptor is not None,
             })
             self._spawn(self._peer_listen_loop(peer))
             return True

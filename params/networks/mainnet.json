@@ -64,6 +64,7 @@
     "web_wallet_send": false,
     "dex": false,
     "bridge": false,
-    "exchange_adapter": false
+    "exchange_adapter": false,
+    "standalone_exchange_wallet": false
   }
 }

@@ -1,0 +1,34 @@
+# Review-only Simnet candidate. Existing laboratory wallet required.
+# Production requires separate reviewed sole-signing custody and anchor backends.
+[Unit]
+Description=BTC-K isolated Simnet exchange wallet broker candidate
+After=network-online.target
+
+[Service]
+Type=simple
+User=btck-wallet
+WorkingDirectory=/opt/btck-wallet-candidate
+Environment=PYTHONPATH=/opt/btck-wallet-candidate/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+StateDirectory=btck-exchange-wallet
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -m exchange_wallet.journal_service serve-broker --network simnet --wallet /var/lib/btck-exchange-wallet/wallet.db --password-file /etc/btck-wallet-lab/broker/wallet-password --node-url http://127.0.0.1:17110/rpc --node-token-file /etc/btck-wallet-lab/broker/node-token --witness-url http://127.0.0.1:17114/ --witness-token-file /etc/btck-wallet-lab/broker/witness-token --owner-secret-file /etc/btck-wallet-lab/broker/writer-secret --epoch 1 --min-confirmations 1 --fee-satk 10000 --rpc-token-file /etc/btck-wallet-lab/broker/frontend-token --port 17112
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/btck-exchange-wallet
+MemoryMax=2G
+CPUQuota=100%
+TasksMax=128

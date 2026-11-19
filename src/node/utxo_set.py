@@ -69,6 +69,20 @@ class UTXODelta(MutableMapping):
         candidate.removed = self.removed.copy()
         return candidate
 
+    def jackpot_items(self):
+        """Read pool inputs from the derived base index and staged changes."""
+        indexed = getattr(self.base, 'jackpot_items', None)
+        entries = indexed() if indexed is not None else (
+            (key, entry) for key, entry in self.base.items()
+            if entry.kind == 'jackpot_pool'
+        )
+        for key, entry in entries:
+            if key not in self.removed and key not in self.updates:
+                yield key, entry
+        for key, entry in self.updates.items():
+            if entry.kind == 'jackpot_pool':
+                yield key, entry
+
     def commit(self):
         before = {key: self.base.get(key, _UNDO_ABSENT)
                   for key in self.removed | self.updates.keys()}
@@ -147,8 +161,12 @@ class TrackedUTXODict(dict):
     def __init__(self, values=()):
         super().__init__()
         self._undo_journal = None
+        self._snapshot_observer = None
         self.total_satk = 0
         self.kind_totals: Dict[str, int] = {}
+        # Derived from the mapping on import; never persisted or consensus data.
+        # Entries are replaced on mutation, as required by the cached totals.
+        self._jackpot_outpoints = set()
         self.update(values)
 
     def _add_entry(self, entry: UTXOEntry, sign: int) -> None:
@@ -165,6 +183,9 @@ class TrackedUTXODict(dict):
             self._add_entry(previous, -1)
         super().__setitem__(key, value)
         self._add_entry(value, 1)
+        self._jackpot_outpoints.discard(key)
+        if value.kind == 'jackpot_pool':
+            self._jackpot_outpoints.add(key)
 
     def __delitem__(self, key) -> None:
         if key not in self:
@@ -172,6 +193,38 @@ class TrackedUTXODict(dict):
         self._remember(key)
         self._add_entry(self[key], -1)
         super().__delitem__(key)
+        self._jackpot_outpoints.discard(key)
+
+    def jackpot_items(self):
+        for key in self._jackpot_outpoints:
+            yield key, self[key]
+
+    def setdefault(self, key, default=None):
+        if key in self:
+            return self[key]
+        self[key] = default
+        return default
+
+    def popitem(self):
+        if not self:
+            raise KeyError('popitem(): dictionary is empty')
+        key = next(reversed(self))
+        return key, self.pop(key)
+
+    def __ior__(self, values):
+        self.update(values)
+        return self
+
+    def __copy__(self):
+        return type(self)(self)
+
+    def __deepcopy__(self, memo):
+        from copy import deepcopy
+        result = type(self)()
+        memo[id(self)] = result
+        for key, value in self.items():
+            result[deepcopy(key, memo)] = deepcopy(value, memo)
+        return result
 
     def pop(self, key, *default):
         if key not in self:
@@ -188,15 +241,24 @@ class TrackedUTXODict(dict):
             self[key] = value
 
     def clear(self) -> None:
-        if self._undo_journal is not None:
+        if self._undo_journal is not None or self._snapshot_observer is not None:
             for key in list(self):
                 del self[key]
             return
         super().clear()
         self.total_satk = 0
         self.kind_totals.clear()
+        self._jackpot_outpoints.clear()
 
     def _remember(self, key):
+        observer = self._snapshot_observer
+        if observer is not None:
+            try:
+                observer(key, self.get(key))
+            except Exception:
+                # An auxiliary wallet snapshot must never reject a valid block.
+                # Its reader checks observer identity and refuses the snapshot.
+                self._snapshot_observer = None
         journal = self._undo_journal
         if journal is not None and key not in journal:
             journal[key] = self.get(key, _UNDO_ABSENT)
@@ -584,8 +646,7 @@ class UTXOSet:
             pool_entries = sorted(
                 (
                     (outpoint, entry)
-                    for outpoint, entry in overlay.items()
-                    if entry.kind == "jackpot_pool"
+                    for outpoint, entry in overlay.jackpot_items()
                 ),
                 key=lambda item: (item[1].block_height, item[0]),
             )
@@ -632,12 +693,16 @@ class UTXOSet:
     def revert_block(self, block_hash: str):
         """Rollback a block during DAG reorganization"""
         created = self._block_created_undo.pop(block_hash, [])
+        created_in_block = set(created)
         for outpoint in created:
             self.utxos.pop(outpoint, None)
 
         spent = self._block_spent_undo.pop(block_hash, [])
         for outpoint, entry in spent:
-            self.utxos[outpoint] = entry
+            # Includes legacy persisted undo records: an output created and
+            # consumed within this block must remain absent after rollback.
+            if outpoint not in created_in_block:
+                self.utxos[outpoint] = entry
         self._block_fees.pop(block_hash, None)
         self._block_accepted_txids.pop(block_hash, None)
 
