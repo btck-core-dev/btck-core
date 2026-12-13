@@ -74,6 +74,15 @@ class NetworkConfig:
     release_approved: bool
     release_approval_id: str
     consensus_fingerprint: str
+    # Optional depth rules (docs/279).  None = not configured: no check at all,
+    # and the manifest (hence consensus_fingerprint) is unchanged.
+    merge_depth: Optional[int] = None
+    finality_depth: Optional[int] = None
+    depth_rules_activation_blue_score: Optional[int] = None
+
+    @property
+    def depth_rules_enabled(self) -> bool:
+        return self.depth_rules_activation_blue_score is not None
 
     @property
     def is_mainnet(self) -> bool:
@@ -156,6 +165,19 @@ def _parse_manifest(path: Path, requested_name: str) -> NetworkConfig:
         validate_compact_target(daa_initial_bits, pow_limit_bits)
     except ValueError as exc:
         raise NetworkConfigurationError(f"Invalid DAA initial target: {exc}") from exc
+    depth_raw = consensus.get("depth_rules")
+    merge_depth = finality_depth = depth_activation = None
+    if depth_raw is not None:
+        _require(isinstance(depth_raw, dict) and set(depth_raw) == {
+            "merge_depth", "finality_depth", "activation_blue_score"},
+            "consensus.depth_rules must have exactly merge_depth, finality_depth, activation_blue_score")
+        _require(all(type(depth_raw[k]) is int for k in depth_raw), "consensus.depth_rules values must be integers")
+        merge_depth = depth_raw["merge_depth"]
+        finality_depth = depth_raw["finality_depth"]
+        depth_activation = depth_raw["activation_blue_score"]
+        _require(100 <= merge_depth <= 1_000_000, "merge_depth is outside the safe range")
+        _require(merge_depth < finality_depth <= 10_000_000, "finality_depth must exceed merge_depth")
+        _require(0 <= depth_activation, "depth rules activation must be non-negative")
     eco_output = consensus.get("eco_fund_output", [])
     _require(
         isinstance(eco_output, list)
@@ -256,6 +278,9 @@ def _parse_manifest(path: Path, requested_name: str) -> NetworkConfig:
         release_approved=approved,
         release_approval_id=str(approval_id),
         consensus_fingerprint=consensus_fingerprint,
+        merge_depth=merge_depth,
+        finality_depth=finality_depth,
+        depth_rules_activation_blue_score=depth_activation,
     )
 
 

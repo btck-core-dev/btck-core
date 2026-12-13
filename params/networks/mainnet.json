@@ -44,7 +44,12 @@
         "combo": 50
       }
     },
-    "p2p_protocol_version": "1.2.0"
+    "p2p_protocol_version": "1.2.0",
+    "depth_rules": {
+      "merge_depth": 3600,
+      "finality_depth": 86400,
+      "activation_blue_score": 3497594
+    }
   },
   "genesis": {
     "version": 2,

@@ -56,16 +56,20 @@ class TestPrivateWebSurfaces(unittest.TestCase):
         names = ("participate.html", "genesis.html", "releases.html", "llms.txt")
         docs = "\n".join((ROOT / "web" / name).read_text(encoding="utf-8") for name in names)
         self.assertIsNone(re.search(r"[\u3400-\u9fff]", docs))
-        self.assertIn("PUBLIC MINING CLOSED", docs)
-        self.assertIn("DOWNLOADS NOT YET OPEN", docs)
-        self.assertIn("PENDING", docs)
+        # Mainnet launched 2026-10; status labels must reflect the live state
+        # while still disclaiming products that are not live.
+        self.assertIn("MAINNET LIVE", docs)
+        self.assertIn("SIGNED RELEASE", docs)
+        self.assertIn("There is no public DEX, bridge, presale, staking program", docs)
+        self.assertIn("not live products", docs)
 
     def test_machine_network_record_is_valid_and_conservative(self):
         import json
         record = json.loads((ROOT / "web" / "network.json").read_text(encoding="utf-8"))
         self.assertEqual(record["network"]["chain_id"], "btck-mainnet-v1")
         self.assertEqual(record["genesis"]["hash"], "b9249be0f1b57021a9cfef8241a499c6e975a91e24d6a3fc22ce850000000000")
-        self.assertFalse(record["availability"]["public_mining"])
+        self.assertTrue(record["availability"]["public_mining"])
+        self.assertFalse(record["availability"]["dex"])
         self.assertFalse(record["availability"]["gpu_market"])
 
     def test_pool_ui_never_copies_or_searches_payout_addresses(self):

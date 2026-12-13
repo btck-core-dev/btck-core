@@ -37,8 +37,9 @@ class EmptyBlockHotpathTests(unittest.TestCase):
     def test_empty_block_mempool_cleanup_does_not_scan_selected_chain(self):
         daemon=BTCKDaemon.__new__(BTCKDaemon)
         daemon.chain_store=None
-        daemon.dag=SimpleNamespace(add_block=Mock(return_value=True),
+        daemon.dag=SimpleNamespace(add_block=Mock(return_value=True),selected_tip='00'*32,
                                   virtual_selected_parent_chain=UntouchableHistory())
+        daemon._wallet_state_snapshots=None
         daemon.mempool={};daemon._revalidate_mempool=Mock()
         block=SimpleNamespace(hash='ab'*32,transactions=[])
         self.assertTrue(daemon.accept_block(block))
@@ -46,7 +47,8 @@ class EmptyBlockHotpathTests(unittest.TestCase):
 
     def test_nonempty_block_retains_existing_mempool_removal_and_revalidation(self):
         daemon=BTCKDaemon.__new__(BTCKDaemon);daemon.chain_store=None
-        daemon.dag=SimpleNamespace(add_block=Mock(return_value=True),virtual_selected_parent_chain=['ab'*32])
+        daemon.dag=SimpleNamespace(add_block=Mock(return_value=True),selected_tip='00'*32,virtual_selected_parent_chain=['ab'*32])
+        daemon._wallet_state_snapshots=None
         daemon.mempool={'payment':object(),'other':object()};daemon._revalidate_mempool=Mock()
         self.assertTrue(daemon.accept_block(SimpleNamespace(hash='ab'*32,transactions=[SimpleNamespace(txid='payment')])))
         self.assertEqual(set(daemon.mempool),{'other'})

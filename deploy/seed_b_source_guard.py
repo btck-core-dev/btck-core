@@ -14,7 +14,7 @@ import time
 import urllib.request
 
 URL = 'https://bitcoin-k.com/api/stats'
-FINGERPRINT = '305828370fdbd5c116dd264ab29c9ba908a0f2409ba9f2b5d7e865ea7177c4f0'
+FINGERPRINT = 'a050895ab227f67bffd2d495468b3d2f9763ff5a352b8c3fdf7392f6d78ec792'
 GENESIS = 'b9249be0f1b57021a9cfef8241a499c6e975a91e24d6a3fc22ce850000000000'
 LEASE = Path('/var/lib/btck/source-health-lease.json')
 PEERS = Path('/etc/btck/standby-managed-peers.json')

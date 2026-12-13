@@ -232,7 +232,29 @@ class BlockDAG:
                 tip,
             ),
         )
-        return [selected, *candidates[: self.network.max_parents - 1]]
+        if not self._depth_rules_active(selected):
+            return [selected, *candidates[: self.network.max_parents - 1]]
+        return self._depth_safe_parents(selected, candidates)
+
+    def _depth_safe_parents(self, selected: str, candidates) -> List[str]:
+        """Template parents that satisfy merge depth (docs/279), in candidate order.
+
+        A tip is added only if the parent set, and its merge set, stay within
+        merge_depth of the selected tip; too-old side tips are left out (they
+        remain in the DAG and are simply never merged).  At most max_parents.
+        """
+        parents = [selected]
+        for tip in candidates:
+            if len(parents) >= self.network.max_parents:
+                break
+            trial = parents + [tip]
+            try:
+                self._check_merge_depth(selected, trial)
+                self._check_merge_depth(selected, self._calculate_merge_set(selected, trial))
+            except ValueError:
+                continue
+            parents = trial
+        return parents
 
     def expected_bits(self, parents: List[str]) -> int:
         if not parents:
@@ -624,6 +646,10 @@ class BlockDAG:
                         setattr(blue, field, value)
                 raise
 
+        # Finality (docs/279): refuse a reorganization deeper than
+        # finality_depth before any state is touched.
+        self._check_finality(block)
+
         # Journal only first writes during a selected-tip reorganization.
         # Stored header/GHOSTDAG topology is immutable. Copying every historical
         # accounting field/map/Combo candidate for a short reorg was O(height).
@@ -713,7 +739,15 @@ class BlockDAG:
         # canonical header hash. Avoid performing the expensive kHeavyHash a
         # second time for the same durable record during startup.
         self._validate_block(block, verify_header_hash=False)
-        return self._commit_validated_block(block)
+        if self.network.depth_rules_activation_blue_score is None:
+            return self._commit_validated_block(block)
+        # Same metadata/finality decision as add_block, before any mutation.
+        self._populate_ghostdag_metadata(block)
+        selected_block = self.blocks[self.selected_tip]
+        if ((block.blue_work, block.hash) > (selected_block.blue_work, selected_block.hash)
+                and block.selected_parent != self.selected_tip):
+            self._check_finality(block)
+        return self._commit_validated_block(block, metadata_ready=True)
 
     def _commit_validated_block(
         self, block: DAGBlock, *, metadata_ready: bool = False
@@ -917,6 +951,72 @@ class BlockDAG:
         self.tips.add(block.hash)
         return True
 
+    # ------------------------------------------------------------------
+    # Depth rules (docs/279): merge depth and finality depth.  Both apply
+    # only when configured and only to blocks whose selected parent has
+    # reached the activation blue score; earlier history is untouched.
+    # ------------------------------------------------------------------
+    def _depth_rules_active(self, selected_parent_hash: str) -> bool:
+        network = self.network
+        return (network.depth_rules_activation_blue_score is not None
+                and self.blocks[selected_parent_hash].blue_score
+                >= network.depth_rules_activation_blue_score)
+
+    def _check_merge_depth(self, selected_parent_hash: str, hashes) -> None:
+        """Reject a block referencing (or merging) anything older than merge_depth.
+
+        Called on the parents before the merge set is computed, so an
+        old-parent block is refused without a deep DAG traversal, and again
+        on the computed merge set.
+        """
+        floor = self.blocks[selected_parent_hash].blue_score - self.network.merge_depth
+        for block_hash in hashes:
+            if self.blocks[block_hash].blue_score < floor:
+                raise ValueError(
+                    f"Block violates merge depth: {block_hash} is more than "
+                    f"{self.network.merge_depth} blue score below the selected parent")
+
+    def _on_selected_chain(self, block_hash: str) -> bool:
+        """True if ``block_hash`` is on the current virtual selected-parent chain.
+
+        Blue score strictly increases along the selected chain, so a binary
+        search by blue score finds the only candidate position (O(log n)
+        block lookups; no lifetime index needed in either storage mode).
+        """
+        chain = self.virtual_selected_parent_chain
+        target = self.blocks[block_hash].blue_score
+        low, high = 0, len(chain) - 1
+        while low <= high:
+            middle = (low + high) // 2
+            score = self.blocks[chain[middle]].blue_score
+            if score == target:
+                return chain[middle] == block_hash
+            if score < target:
+                low = middle + 1
+            else:
+                high = middle - 1
+        return False
+
+    def _check_finality(self, block: DAGBlock) -> None:
+        """Reject a block whose adoption would roll the selected chain back
+        more than finality_depth blue score.  Must run on a block that would
+        become the new selected tip by a reorganization (its selected parent
+        is not the current selected tip)."""
+        if not self._depth_rules_active(block.selected_parent):
+            return
+        floor = self.blocks[self.selected_tip].blue_score - self.network.finality_depth
+        current = block.selected_parent
+        while not self._on_selected_chain(current):
+            if self.blocks[current].blue_score < floor:
+                break
+            current = self.blocks[current].selected_parent
+            if current is None:
+                break
+        if current is None or self.blocks[current].blue_score < floor:
+            raise ValueError(
+                f"Block violates finality: adopting it would reorganize more than "
+                f"{self.network.finality_depth} blue score of the selected chain")
+
     def _populate_ghostdag_metadata(self, block: DAGBlock) -> None:
         """Populate deterministic GHOSTDAG fields without mutating DAG state."""
 
@@ -927,9 +1027,14 @@ class BlockDAG:
         )
         selected_parent = self.blocks[selected_parent_hash]
         block.selected_parent = selected_parent_hash
+        depth_rules = self._depth_rules_active(selected_parent_hash)
+        if depth_rules:
+            self._check_merge_depth(selected_parent_hash, block.parents)
 
         # 2. Compute the complete merge set and classify it into the K-cluster.
         block.merge_set = self._calculate_merge_set(selected_parent_hash, block.parents)
+        if depth_rules:
+            self._check_merge_depth(selected_parent_hash, block.merge_set)
         (
             block.merge_set_blues,
             block.merge_set_reds,
@@ -948,7 +1053,8 @@ class BlockDAG:
         )
 
     def get_tips(self) -> List[str]:
-        if len(self.tips) <= self.network.max_parents:
+        if len(self.tips) <= self.network.max_parents and not (
+                self.selected_tip in self.tips and self._depth_rules_active(self.selected_tip)):
             return list(self.tips)
         # Keep generic block construction aligned with the mining-template tip
         # cleanup policy.  The selected tip anchors consensus; remaining parent
@@ -963,6 +1069,8 @@ class BlockDAG:
             ),
         )
         selected = [self.selected_tip] if self.selected_tip in self.tips else []
+        if selected and self._depth_rules_active(self.selected_tip):
+            return self._depth_safe_parents(self.selected_tip, sorted_others)
         remaining_slots = self.network.max_parents - len(selected)
         return selected + sorted_others[:remaining_slots]
 

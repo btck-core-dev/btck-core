@@ -1,8 +1,8 @@
 {
   "chain_id": "btck-mainnet-v1",
-  "consensus_fingerprint": "305828370fdbd5c116dd264ab29c9ba908a0f2409ba9f2b5d7e865ea7177c4f0",
+  "consensus_fingerprint": "a050895ab227f67bffd2d495468b3d2f9763ff5a352b8c3fdf7392f6d78ec792",
   "genesis_hash": "b9249be0f1b57021a9cfef8241a499c6e975a91e24d6a3fc22ce850000000000",
   "name": "mainnet",
   "release_approval_id": "BTCK-STAGEB-20261012-AGY-001",
-  "version": "3.2.14"
+  "version": "3.2.15"
 }
