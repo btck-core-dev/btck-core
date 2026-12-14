@@ -24,6 +24,7 @@ from privacy.stealth_address import StealthKeyPair
 from tokenomics.emission_schedule import SATS_PER_COIN
 from p2p.p2p_network import P2PNetwork
 from consensus.safeguards import consensus_guardian, SignedNetworkAlert, NetworkAlertPayload
+from consensus.genesis import timestamp_ms, timestamp_from_ms
 from config.network import NetworkConfig, load_network
 from node.chain_store import ChainStore
 from node.utxo_set import UTXOEntry
@@ -193,6 +194,15 @@ class BTCKDaemon:
         valid,error,fee=self.dag.utxo_set.validate_transaction(tx,height,view)
         if valid:self._remember_mempool_proof(tx,height,view,fee)
         return valid,error,fee
+
+    def _template_timestamp(self, parents):
+        """Whole-millisecond template time, strictly after every parent (J3).
+
+        The sub-millisecond fraction is not committed, so templates never carry
+        one; the child stays in a later millisecond than its newest parent.
+        """
+        newest_parent_ms = max(timestamp_ms(self.dag.blocks[p].timestamp) for p in parents)
+        return timestamp_from_ms(max(timestamp_ms(time.time()), newest_parent_ms + 1))
 
     @staticmethod
     def _apply_mempool_transaction(overlay,tx,height):
@@ -712,7 +722,7 @@ class BTCKDaemon:
                     "chain_id": self.network.chain_id,
                     "target_bits": target_bits,
                     "blue_score": selected.blue_score + 1,
-                    "timestamp": max(time.time(), max(self.dag.blocks[parent].timestamp for parent in tips) + 0.000001),
+                    "timestamp": self._template_timestamp(tips),
                     "transactions": self._template_transactions(),
                     "mempool_size": len(self.mempool),
                     "transaction_relay_peers": sum(1 for p in self.p2p.peers.values() if p.handshake_complete and p.tx_relay),

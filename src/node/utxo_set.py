@@ -19,6 +19,7 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from privacy.wallet_engine import (
     schnorr_verify,
+    check_transaction_canonical,
     TxInput,
     TxOutput,
     StealthTransaction,
@@ -352,6 +353,10 @@ class UTXOSet:
         Returns (is_valid, error_msg, fee_satk).
         """
         view = self.utxos if utxos is None else utxos
+        try:
+            check_transaction_canonical(tx, verify_signatures=False)
+        except ValueError as exc:
+            return False, str(exc), 0
         if not tx.inputs:
             return False, "Transaction has no inputs", 0
         if not tx.outputs:
@@ -382,6 +387,12 @@ class UTXOSet:
                 confirmations = current_height - utxo.block_height
                 if confirmations < req_maturity:
                     return False, f"Coinbase maturity violation: {confirmations} / {req_maturity} confirmations", 0
+
+            # The input's committed key must be the spent output's key, so the
+            # context-free signature check (check_transaction_canonical) and
+            # this ledger check always agree (internal review J1).
+            if inp.P_onetime_hex != utxo.P_onetime_hex:
+                return False, f"Input key does not match UTXO key: {outpoint}", 0
 
             # Verify input amount matches UTXO
             if inp.amount_satk != utxo.amount_satk:

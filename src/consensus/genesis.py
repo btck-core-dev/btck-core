@@ -58,6 +58,28 @@ def serialize_block_header(
     return v_bytes + chain_bytes + p_count + p_bytes + ts_bytes + bits_bytes + nonce_bytes + cb_bytes + payload_hash
 
 
+def timestamp_ms(timestamp: float) -> int:
+    """Committed millisecond value of a block timestamp.
+
+    The proof of work commits ``int(timestamp * 1000)``; the fraction below one
+    millisecond is not committed anywhere.  Consensus rules must compare only
+    this value, otherwise a relayed copy with a different fraction under the
+    same hash can change a verdict (internal review J3).
+    """
+    return int(timestamp * 1000)
+
+
+def timestamp_from_ms(ms: int) -> float:
+    """Smallest float whose committed millisecond value is exactly ``ms``."""
+    import math
+    value = ms / 1000
+    while timestamp_ms(value) < ms:
+        value = math.nextafter(value, math.inf)
+    while value > 0 and timestamp_ms(math.nextafter(value, 0.0)) == ms:
+        value = math.nextafter(value, 0.0)
+    return value
+
+
 def build_pre_pow_hash(
     version: int,
     chain_id: str,
@@ -113,7 +135,7 @@ def calculate_block_pow(
     )
     if matrix is None:
         matrix = generate_matrix(seed)
-    return calculate_pow_value(seed, int(timestamp * 1000), nonce, matrix)
+    return calculate_pow_value(seed, timestamp_ms(timestamp), nonce, matrix)
 
 def generate_genesis_block(network: Optional[NetworkConfig] = None) -> dict:
     """Build and verify the immutable genesis for the selected network."""

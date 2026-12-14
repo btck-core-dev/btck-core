@@ -16,6 +16,10 @@ from p2p.p2p_network import (
 )
 from p2p.standby_sync import StandbySyncNetwork
 
+# A recovery root re-requested this many times without being admitted is
+# treated as unobtainable, so it cannot park history sync forever (G4).
+MAX_RECOVERY_ROOT_ATTEMPTS = 64
+
 
 @dataclass
 class ConnectionRequest:
@@ -104,6 +108,7 @@ class ManagedSyncNetwork(StandbySyncNetwork):
         self._relay_queues = {}
         self._relay_tasks = {}
         self._orphan_recovery_roots = {}
+        self._recovery_root_attempts = {}
 
     @staticmethod
     def _split_address(address):
@@ -327,7 +332,10 @@ class ManagedSyncNetwork(StandbySyncNetwork):
             roots = {h for h in roots if h not in self.dag.blocks}
             if len(roots) > MAX_ORPHANS + MAX_QUEUED_REQUESTS + MAX_INV_BLOCKS:
                 raise RuntimeError('P2P recovery root capacity exceeded')
+            roots = {h for h in roots if h not in self._invalid_blocks}
             self._orphan_recovery_roots = dict.fromkeys(sorted(roots))
+            self._recovery_root_attempts = {
+                h: n for h, n in self._recovery_root_attempts.items() if h in roots}
         # Keep one compact continuation hash per cache segment. Resume the
         # deepest segment first, rather than repeatedly walking from the tip.
         # Both the payload cache AND the continuation hash stack are bounded.
@@ -348,15 +356,22 @@ class ManagedSyncNetwork(StandbySyncNetwork):
     async def _pump_ibd_requests(self, peer):
         if self._orphan_recovery_roots:
             for h in tuple(self._orphan_recovery_roots):
-                if h in self.dag.blocks:
+                attempts = self._recovery_root_attempts.get(h, 0)
+                if (h in self.dag.blocks or h in self._invalid_blocks
+                        or attempts >= MAX_RECOVERY_ROOT_ATTEMPTS):
+                    # Admitted, known invalid, or unobtainable: a root that can
+                    # never be admitted must not suppress history sync forever.
                     self._orphan_recovery_roots.pop(h)
+                    self._recovery_root_attempts.pop(h, None)
             if not self._orphan_recovery_roots:
                 self._sync_event('orphan_recovery_complete', peer)
             elif not self.orphan_pool and not any(
                     p.parent_queue or p.requested_blocks for p in self._recovery_peers(peer)):
                 # Re-fetch one retained descendant after its ancestor segment
                 # commits. This resolves deep ancestry within bounded resource budgets.
-                peer.parent_queue.append(next(reversed(self._orphan_recovery_roots)))
+                root = next(reversed(self._orphan_recovery_roots))
+                self._recovery_root_attempts[root] = self._recovery_root_attempts.get(root, 0) + 1
+                peer.parent_queue.append(root)
         await super()._pump_ibd_requests(peer)
 
     async def _request_next_ibd_batch(self, peer):
@@ -373,7 +388,7 @@ class ManagedSyncNetwork(StandbySyncNetwork):
         # front, commit it, then release the next bounded gossip hint.
         for h in list(peer.deferred_gossip):
             peer.deferred_gossip.pop(h, None)
-            if h not in self.dag.blocks:
+            if h not in self.dag.blocks and h not in self._invalid_blocks:
                 peer.parent_queue.append(h)
                 break
         await self._pump_ibd_requests(peer)

@@ -11,6 +11,7 @@ Features:
 7. Bi-directional Gossip & Relay across active peer mesh.
 """
 
+from collections import OrderedDict
 import asyncio
 import json
 import logging
@@ -24,7 +25,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from node.blockdag import BlockDAG, DAGBlock, transaction_commitment
 from consensus.pow import hash_meets_target
-from privacy.wallet_engine import transaction_from_dict, transaction_to_dict
+from privacy.wallet_engine import transaction_from_dict, transaction_to_dict, check_transaction_canonical
+from consensus.genesis import timestamp_ms
+from node.blockdag import check_block_input_limit
 
 logger = logging.getLogger("btck-p2p")
 
@@ -43,6 +46,33 @@ MAX_ORPHAN_BYTES = 32 * 1024 * 1024
 MAX_INV_BLOCKS = 500
 MAX_LOCATOR_HASHES = 64
 MAX_PEER_SCORE = 200
+# A block that breaks the merge-depth or merge-set-size rule is invalid forever
+# (the result depends only on the block and its past).  Remember such hashes so
+# a repeat or a child of one is dropped before any DAG traversal.
+MAX_REMEMBERED_INVALID_BLOCKS = 20000
+PERMANENT_INVALID_PENALTY = -50
+# Strikes per remote host survive reconnects: the offending message closes the
+# connection, so a per-connection score alone would reset to the initial value.
+PERMANENT_INVALID_STRIKES_TO_BAN = 2
+MAX_REMEMBERED_STRIKE_HOSTS = 4096
+# Errors that depend only on the block's parent set, which the header hash
+# commits to exactly (parents are checked to be canonical lowercase hex before
+# any lookup), so the block can never become valid.  Deliberately NOT included:
+# anything that depends on fields the header hash does not commit to exactly
+# (fractional timestamp, transaction list, encodings), on the local clock, on
+# the current tip (finality) or on ledger state -- a peer could otherwise send a
+# malleated copy of an honest block under the same hash (internal review H2).
+PERMANENT_INVALID_PREFIXES = (
+    "Block violates merge depth",
+    "Block merge set exceeds the network consensus limit",
+)
+# Depends on the receiver's current selected chain, so an honest peer on the
+# other side of a split may send it: drop without penalty, never remember.
+TIP_DEPENDENT_PREFIXES = ("Block violates finality",)
+
+
+def is_permanently_invalid(exc: BaseException) -> bool:
+    return isinstance(exc, ValueError) and str(exc).startswith(PERMANENT_INVALID_PREFIXES)
 IBD_REQUEST_WINDOW = 16
 BLOCK_REQUEST_TIMEOUT = 30.0
 MAX_QUEUED_REQUESTS = MAX_INV_BLOCKS + MAX_ORPHANS
@@ -123,6 +153,8 @@ class P2PNetwork:
         # Ban by host, not ephemeral source port.  Otherwise reconnecting from
         # a new port bypasses the penalty immediately.
         self.banned_addrs: Set[str] = set()
+        self._invalid_blocks: "OrderedDict[str, None]" = OrderedDict()
+        self._invalid_relay_strikes: "OrderedDict[str, int]" = OrderedDict()
         self.orphan_pool: Dict[str, DAGBlock] = {}  # block_hash -> DAGBlock awaiting missing parents
         # Reverse dependency index for orphan resolution.  IBD can receive a
         # full page of children before their merge parents; scanning every
@@ -260,6 +292,10 @@ class P2PNetwork:
             logger.warning("Peer %s loop terminated: %s: %s", peer.peer_addr,
                            type(e).__name__, str(e)[:256])
         finally:
+            # A penalty raised from inside _process_msg must still ban; the
+            # normal-return check above is skipped when the handler raises.
+            if peer.banned:
+                self.banned_addrs.add(peer.peer_host)
             if peer.peer_addr in self.peers:
                 del self.peers[peer.peer_addr]
             try:
@@ -443,7 +479,7 @@ class P2PNetwork:
             # tens of thousands of descendants before the first page finishes.
             if "more" not in payload and (peer.ibd_pending or peer.ibd_waiting_page or peer.ibd_more):
                 for h in hashes:
-                    if h not in self.dag.blocks:
+                    if h not in self.dag.blocks and h not in self._invalid_blocks:
                         if len(peer.deferred_gossip) >= MAX_INV_BLOCKS and h not in peer.deferred_gossip:
                             peer.deferred_gossip.pop(next(iter(peer.deferred_gossip)))
                             self._sync_event("gossip_hint_evicted", peer)
@@ -467,6 +503,7 @@ class P2PNetwork:
                 if (
                     h not in self.dag.blocks
                     and h not in self.orphan_pool
+                    and h not in self._invalid_blocks
                     and h not in peer.requested_blocks
                 ):
                     queue = peer.ibd_queue if "more" in payload else peer.parent_queue
@@ -512,7 +549,12 @@ class P2PNetwork:
             peer.request_deadlines.pop(h, None)
             peer.ibd_inflight.discard(h)
             self._sync_event("received", peer, h)
+            if h in self._invalid_blocks:
+                self._sync_event("known_invalid", peer, h)
+                self._strike_permanent_invalid(peer)
+                raise ValueError("Peer relayed a block already rejected as permanently invalid")
             if h not in self.dag.blocks:
+                self._check_block_wire_format(payload)
                 cb = payload.get("coinbase_output", ["00"*33, "00"*33])
                 cb_tuple = (bytes.fromhex(cb[0]), bytes.fromhex(cb[1]))
                 
@@ -533,14 +575,51 @@ class P2PNetwork:
                 )
                 if blk.hash != h:
                     raise ValueError("Peer block hash does not match the serialized header")
+                if blk.payload_hash != transaction_commitment(blk.transactions):
+                    # The header commits to payload_hash, not to the list: a
+                    # copy with other transactions under the same hash is a
+                    # malformed message, never a verdict on the block (H2).
+                    raise ValueError("Malformed block message: transactions do not match payload_hash")
 
                 # Check if parents exist locally
+                if any(p in self._invalid_blocks for p in blk.parents):
+                    self._sync_event("child_of_invalid", peer, h)
+                    self._strike_permanent_invalid(peer)
+                    # Only a header with real proof of work may occupy the
+                    # bounded cache; a free header must not evict entries.
+                    try:
+                        self._validate_orphan_header(blk)
+                    except ValueError:
+                        pass
+                    else:
+                        self._remember_invalid(h)
+                    raise ValueError("Peer block descends from a permanently invalid block")
                 missing_parents = [p for p in blk.parents if p not in self.dag.blocks]
                 if missing_parents:
+                    pooled = self.orphan_pool.get(h)
+                    if pooled is not None and pooled.timestamp == blk.timestamp and [
+                        transaction_to_dict(tx) for tx in pooled.transactions
+                    ] == [transaction_to_dict(tx) for tx in blk.transactions]:
+                        # The same copy again: nothing to check (review K1).
+                        await self._complete_block_request(peer, h)
+                        return
                     # Cheap context-free rules must pass before untrusted data
                     # can occupy the cache or trigger ancestor downloads. DAA,
                     # parent timestamps and ledger rules still run at admission.
                     self._validate_orphan_header(blk)
+                    check_block_input_limit(blk.transactions)
+                    # After the header's proof of work, which for an orphan is
+                    # only checked against the network's minimum difficulty:
+                    # canonical encoding, but no signature work here (review
+                    # K1). Signatures are verified at admission, when the
+                    # DAA has fixed the block's difficulty. A copy with a bad
+                    # signature fails there and is dropped alone, keeping the
+                    # orphans that wait for its hash.
+                    for tx in blk.transactions:
+                        try:
+                            check_transaction_canonical(tx, verify_signatures=False)
+                        except ValueError as exc:
+                            raise ValueError(f"Malformed block message: transaction {exc}") from None
                     wire_size = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
                     self._ensure_orphan_capacity(peer, h, wire_size)
                     # A peer can advertise the same unresolved child again.
@@ -593,7 +672,26 @@ class P2PNetwork:
                 except Exception as e:
                     self._sync_event("admission_failed", peer, h, error=type(e).__name__)
                     logger.warning("Block admission failed for %s: %s", h, e)
-                    peer.adjust_score(-15)
+                    if is_permanently_invalid(e):
+                        self._remember_invalid(h)
+                        self._strike_permanent_invalid(peer)
+                    elif isinstance(e, ValueError) and not str(e).startswith(TIP_DEPENDENT_PREFIXES):
+                        peer.adjust_score(-15)
+                    malleated_copy = isinstance(e, ValueError) and str(e).startswith(
+                        "Block contains a non-canonical transaction")
+                    if malleated_copy:
+                        await self._requeue_after_malformed_copy(h, peer.peer_addr)
+                    if isinstance(e, ValueError) and not is_permanently_invalid(e) and not malleated_copy:
+                        # (A malleated copy says nothing about the honest
+                        # block with this hash; keep its waiting children,
+                        # internal review K2.)
+                        # Pooled orphans waiting for this block would otherwise
+                        # re-request it at every handshake (internal review H5).
+                        for child in list(self.orphans_by_parent.get(h, ())):
+                            self._drop_orphan_subtree(child)
+                        self.orphans_by_parent.pop(h, None)
+                    # Finality (tip-dependent) and local/internal failures
+                    # carry no peer penalty.
                     raise RuntimeError(f"block admission failed: {h}") from e
                 # Keep orphan failures out of the catch-all invalid-block
                 # handler: storage failures must not disappear at DEBUG level.
@@ -603,6 +701,116 @@ class P2PNetwork:
                 self._drop_orphan(h)
                 await self._process_orphans(h)
             await self._complete_block_request(peer, h)
+
+    async def _requeue_after_malformed_copy(self, block_hash: str, source_addr) -> None:
+        """A malleated copy of ``block_hash`` was refused (reviews K2/L1).
+
+        The peer that sent the copy is penalised. The hash itself may still be
+        honest: if a peer listed it in its current history page, history sync
+        waits for it, so it is requested again from such a peer (another one
+        than the sender first). Peers that never advertised the hash are not
+        asked, because a request they cannot answer times out and closes
+        their connection. A hash that only arrived by gossip needs no
+        re-request: the next child that arrives queues it as a missing parent.
+        """
+        source = self.peers.get(source_addr) if source_addr else None
+        if source is not None:
+            source.adjust_score(-20)
+        if block_hash in self.dag.blocks or block_hash in self._invalid_blocks:
+            return
+        advertisers = [p for p in self.peers.values()
+                       if p.handshake_complete and block_hash in p.ibd_pending]
+        advertisers.sort(key=lambda p: p.peer_addr == source_addr)
+        for peer in advertisers:
+            if block_hash in peer.requested_blocks or block_hash in peer.parent_queue:
+                return
+            if len(peer.parent_queue) + len(peer.ibd_queue) >= MAX_QUEUED_REQUESTS:
+                continue
+            peer.parent_queue.insert(0, block_hash)
+            try:
+                await self._pump_ibd_requests(peer)
+            except Exception as exc:
+                # Never let a send failure interrupt orphan processing.
+                logger.warning("Re-request of %s from %s failed: %s", block_hash, peer.peer_addr, exc)
+            return
+
+    def _drop_orphan_subtree(self, orphan_hash: str) -> None:
+        """Drop one pooled orphan and every pooled orphan descending from it."""
+        pending = [orphan_hash]
+        while pending:
+            current = pending.pop()
+            self._drop_orphan(current)
+            for child in list(self.orphans_by_parent.get(current, ())):
+                if child in self.orphan_pool:
+                    pending.append(child)
+            self.orphans_by_parent.pop(current, None)
+
+    def _check_block_wire_format(self, payload) -> None:
+        """Exact wire encoding of a BLOCK message (internal review H2).
+
+        The header hash commits to integer fields, to parents as bytes and to
+        a fixed-width coinbase/payload commitment.  Accept only the one
+        canonical encoding, so no field can be re-encoded under the same hash
+        (string/float version, upper-case parent ids, 32+34 coinbase split,
+        over-long payload_hash).  Raised before anything is cached or looked
+        up; a malformed message is never a verdict on the block itself."""
+        def hex_field(value, size):
+            return (isinstance(value, str) and len(value) == 2 * size
+                    and all(c in "0123456789abcdef" for c in value))
+
+        def integer(value):
+            return type(value) is int and value >= 0
+
+        parents = payload.get("parents")
+        if (not isinstance(parents, list) or not parents
+                or len(parents) > self.network.max_parents
+                or not all(hex_field(p, 32) for p in parents)):
+            raise ValueError("Malformed block message: parents")
+        if not (integer(payload.get("version")) and integer(payload.get("bits"))
+                and integer(payload.get("nonce"))):
+            raise ValueError("Malformed block message: integer fields")
+        timestamp = payload.get("timestamp")
+        if (type(timestamp) not in (int, float) or not timestamp >= 0
+                or timestamp == float("inf")):
+            raise ValueError("Malformed block message: timestamp")
+        coinbase = payload.get("coinbase_output")
+        if not (isinstance(coinbase, list) and len(coinbase) == 2
+                and all(hex_field(point, 33) for point in coinbase)):
+            raise ValueError("Malformed block message: coinbase_output")
+        if not hex_field(payload.get("payload_hash"), 32):
+            raise ValueError("Malformed block message: payload_hash")
+        if not isinstance(payload.get("transactions", []), list):
+            raise ValueError("Malformed block message: transactions")
+
+    def _strike_permanent_invalid(self, peer) -> None:
+        """Penalize a relay of a permanently invalid block; the second strike
+        from the same host bans it, also across reconnects."""
+        peer.adjust_score(PERMANENT_INVALID_PENALTY)
+        host = peer.peer_host
+        strikes = self._invalid_relay_strikes.pop(host, 0) + 1
+        self._invalid_relay_strikes[host] = strikes
+        while len(self._invalid_relay_strikes) > MAX_REMEMBERED_STRIKE_HOSTS:
+            self._invalid_relay_strikes.popitem(last=False)
+        if strikes >= PERMANENT_INVALID_STRIKES_TO_BAN:
+            peer.banned = True
+
+    def _remember_invalid(self, block_hash: str) -> None:
+        """Remember a permanently invalid block and drop every pooled orphan
+        descending from it (they passed the orphan PoW check and can never
+        become valid), so none of them waits for, or re-requests, a parent
+        that will never be admitted."""
+        pending = [block_hash]
+        while pending:
+            current = pending.pop()
+            self._invalid_blocks[current] = None
+            self._invalid_blocks.move_to_end(current)
+            for child in list(self.orphans_by_parent.get(current, ())):
+                if child in self.orphan_pool:
+                    self._drop_orphan(child)
+                    pending.append(child)
+            self.orphans_by_parent.pop(current, None)
+        while len(self._invalid_blocks) > MAX_REMEMBERED_INVALID_BLOCKS:
+            self._invalid_blocks.popitem(last=False)
 
     def _validate_orphan_header(self, block):
         if block.version != self.network.block_version:
@@ -616,7 +824,7 @@ class P2PNetwork:
             raise ValueError("Invalid orphan coinbase output")
         if len(block.payload_hash) != 32 or block.payload_hash != transaction_commitment(block.transactions):
             raise ValueError("Invalid orphan payload commitment")
-        if block.timestamp > time.time() + self.network.max_future_seconds:
+        if timestamp_ms(block.timestamp) > timestamp_ms(time.time() + self.network.max_future_seconds):
             raise ValueError("Orphan block timestamp is too far in the future")
         if not hash_meets_target(bytes.fromhex(block.hash), block.bits, self.network.pow_limit_bits):
             raise ValueError("Orphan block proof of work does not meet target")
@@ -635,7 +843,7 @@ class P2PNetwork:
         seen = set()
         while pending:
             h = pending.pop()
-            if h in seen or h in self.dag.blocks:
+            if h in seen or h in self.dag.blocks or h in self._invalid_blocks:
                 continue
             seen.add(h)
             if h in self.orphan_pool:
@@ -659,7 +867,13 @@ class P2PNetwork:
                 continue
             for parent in block.parents:
                 if parent in self.dag.blocks:
-                    await self._process_orphans(parent)
+                    try:
+                        await self._process_orphans(parent)
+                    except Exception as exc:
+                        # A retained orphan's own failure must never close the
+                        # unrelated connection that triggered the retry (G1).
+                        self._sync_event("orphan_retry_failed", peer, h, error=type(exc).__name__)
+                        logger.warning("Retained orphan retry failed for %s: %s", h, exc)
             if h in self.orphan_pool:
                 self._queue_missing_roots(peer, h)
         await self._pump_ibd_requests(peer)
@@ -668,7 +882,8 @@ class P2PNetwork:
         if peer.ibd_pending or peer.ibd_waiting_page or peer.ibd_more:
             return
         for h in list(peer.deferred_gossip):
-            if h not in self.dag.blocks and h not in peer.parent_queue and h not in peer.requested_blocks:
+            if (h not in self.dag.blocks and h not in self._invalid_blocks
+                    and h not in peer.parent_queue and h not in peer.requested_blocks):
                 if len(peer.parent_queue) + len(peer.ibd_queue) >= MAX_QUEUED_REQUESTS:
                     break
                 if h in self.orphan_pool:
@@ -698,7 +913,7 @@ class P2PNetwork:
         while (peer.parent_queue or peer.ibd_queue) and len(peer.requested_blocks) < IBD_REQUEST_WINDOW:
             queue = peer.parent_queue if peer.parent_queue else peer.ibd_queue
             block_hash = queue.pop(0)
-            if block_hash in self.dag.blocks:
+            if block_hash in self.dag.blocks or block_hash in self._invalid_blocks:
                 peer.ibd_pending.discard(block_hash)
                 continue
             if block_hash in self.orphan_pool:
@@ -799,8 +1014,37 @@ class P2PNetwork:
                         await self.broadcast_block(orphan_blk.hash, exclude_peer=origin)
                     ready_parents.append(orphan_blk.hash)
                 except Exception as e:
-                    # Preserve data and reverse indexes for an explicit retry
-                    # after reconnect. Do not misreport receipt as acceptance.
+                    if is_permanently_invalid(e):
+                        # Never retry a block that can never become valid.
+                        self._drop_orphan(orphan_hash)
+                        self._remember_invalid(orphan_hash)
+                        self._sync_event("orphan_permanently_invalid", block_hash=orphan_hash)
+                        logger.warning("Orphan %s is permanently invalid: %s", orphan_hash, e)
+                        continue
+                    if isinstance(e, ValueError) and str(e).startswith(
+                            "Block contains a non-canonical transaction"):
+                        # A malleated copy of this hash (review K1/K2): drop
+                        # it alone; its waiting children stay pooled and the
+                        # honest copy can still be fetched.
+                        self._drop_orphan(orphan_hash)
+                        self._sync_event("orphan_dropped_malformed", block_hash=orphan_hash)
+                        logger.warning("Orphan copy %s dropped: %s", orphan_hash, e)
+                        await self._requeue_after_malformed_copy(orphan_hash, origin)
+                        continue
+                    if isinstance(e, ValueError):
+                        # Invalid now (e.g. finality, future timestamp, ledger
+                        # rules) but not provably forever: drop it and its
+                        # pooled descendants without remembering them.  A
+                        # re-pooled orphan would be retried, and fail, at every
+                        # later handshake (G1).  Normal sync can fetch it again.
+                        self._drop_orphan_subtree(orphan_hash)
+                        self._sync_event("orphan_dropped_invalid", block_hash=orphan_hash,
+                                         error=type(e).__name__)
+                        logger.warning("Orphan %s dropped: %s", orphan_hash, e)
+                        continue
+                    # Local/internal failure: preserve data and reverse indexes
+                    # for an explicit retry after reconnect. Do not misreport
+                    # receipt as acceptance.
                     self.orphan_missing[orphan_hash] = set(orphan_blk.parents)
                     for p in orphan_blk.parents:
                         self.orphans_by_parent.setdefault(p, set()).add(orphan_hash)

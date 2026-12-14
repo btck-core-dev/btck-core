@@ -12,6 +12,7 @@ BTC-K High-Speed BlockDAG Engine (GHOSTDAG Consensus & Virtual Chain Issuance)
 import hashlib
 import copy
 import json
+import math
 import time
 from collections import OrderedDict
 from dataclasses import asdict
@@ -21,7 +22,7 @@ import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from consensus.genesis import calculate_block_pow, generate_genesis_block
+from consensus.genesis import calculate_block_pow, generate_genesis_block, timestamp_ms
 from tokenomics.emission_schedule import (
     get_base_block_reward_sats,
     is_combo_block,
@@ -32,11 +33,40 @@ from tokenomics.emission_schedule import (
     get_combo_spec_for_height,
 )
 from node.utxo_set import UTXOSet
-from privacy.wallet_engine import StealthTransaction
+from privacy.wallet_engine import StealthTransaction, check_transaction_canonical
 from consensus.combo_state_machine import ComboStateMachine
 from config.network import NetworkConfig, load_network
 from consensus.pow import block_work, hash_meets_target
 from consensus.daa import next_difficulty_bits
+
+# Total transaction inputs per block (internal review K1). Every input costs a
+# signature verification before the block can be stored, so the count is
+# bounded before any of that work. History peaks at 200 inputs per block and
+# templates take at most 128.
+MAX_BLOCK_INPUTS = 256
+
+
+def check_block_input_limit(transactions) -> None:
+    total = 0
+    for tx in transactions:
+        total += len(tx.inputs)
+        if total > MAX_BLOCK_INPUTS:
+            raise ValueError("Block exceeds the transaction input limit")
+
+
+# Depth-rule activation work (docs/279; internal reviews G3/H1/J2/J8): the
+# blue work of the selected tip at the moment the depth rules were activated
+# (blue score 3,497,594, block bd54201b...).  Bound in code, not in the
+# manifest, so the consensus fingerprint is unchanged; a manifest whose
+# activation_blue_score differs from the recorded score is refused.  It never
+# decides block validity.  R2 (finality) protects the current selected chain
+# once its tip has at least this much blue work, so a lower-work fork that
+# merely reaches the activation blue score cannot lock a syncing node, and,
+# because the selected tip's blue work never decreases, no reorganization can
+# switch R2 off.
+ACTIVATION_WORK = {
+    "btck-mainnet-v1": (3_497_594, 107_523_620_328_213_491_704),
+}
 
 
 def transaction_commitment(transactions: List[StealthTransaction]) -> bytes:
@@ -130,6 +160,7 @@ class BlockDAG:
         if k_cluster is not None and k_cluster != self.network.ghostdag_k:
             raise ValueError("GHOSTDAG K is consensus-bound by the network manifest")
         self.k_cluster = self.network.ghostdag_k
+        self._activation_work()  # fail closed at startup (internal review J8/K6)
         self.blocks: Dict[str, DAGBlock] = {}
         self.tips: Set[str] = set()
         self.selected_tip: Optional[str] = None
@@ -153,6 +184,11 @@ class BlockDAG:
             10_000,
             int(os.getenv("BTCK_ANCESTOR_CACHE_SIZE", "262144")),
         )
+        # Template-only memo (never consulted by block validation): side tip ->
+        # selected tip at which [selected, tip] alone failed the merge-depth or
+        # merge-set checks.  Reused while that selected tip stays on the
+        # selected chain, so a bad tip is not re-walked for every template.
+        self._unmergeable_tips: Dict[str, str] = {}
         
         self._init_genesis()
 
@@ -232,7 +268,7 @@ class BlockDAG:
                 tip,
             ),
         )
-        if not self._depth_rules_active(selected):
+        if not self.network.depth_rules_enabled:
             return [selected, *candidates[: self.network.max_parents - 1]]
         return self._depth_safe_parents(selected, candidates)
 
@@ -242,19 +278,80 @@ class BlockDAG:
         A tip is added only if the parent set, and its merge set, stay within
         merge_depth of the selected tip; too-old side tips are left out (they
         remain in the DAG and are simply never merged).  At most max_parents.
+        Template-only: nothing here decides block validity.
         """
         parents = [selected]
+        floor = self._merge_depth_floor(selected)
+        chain = self.virtual_selected_parent_chain
+        memo = self._unmergeable_tips
         for tip in candidates:
             if len(parents) >= self.network.max_parents:
                 break
+            if self.blocks[tip].blue_score < floor:
+                continue  # R1 on the parent itself, O(1); it can never be merged again
+            if self._known_unmergeable(tip, chain):
+                continue
             trial = parents + [tip]
             try:
                 self._check_merge_depth(selected, trial)
-                self._check_merge_depth(selected, self._calculate_merge_set(selected, trial))
-            except ValueError:
+                self._check_merge_depth(selected, self._calculate_merge_set(
+                    selected, trial, depth_floor=floor))
+            except ValueError as exc:
+                if len(parents) == 1 and len(chain) and chain[-1] == selected:
+                    cause = "depth" if str(exc).startswith("Block violates merge depth") else "cap"
+                    memo[tip] = [cause, selected, len(chain) - 1]
                 continue
+            memo.pop(tip, None)
             parents = trial
+        if memo:
+            keep = set(self.tips)
+            for tip in self.tips:
+                keep.update(self.blocks[tip].parents)
+            for stale in [h for h in memo if h not in keep]:
+                del memo[stale]
         return parents
+
+    def _known_unmergeable(self, tip: str, chain) -> bool:
+        """Template memo: is [selected tip, tip] known to fail the depth checks?
+
+        An entry [cause, S, pos] records that [S, tip] alone failed while S was
+        chain[pos].  It stays valid while S is still on the selected chain and:
+          * cause "depth": unconditionally -- a member below floor(S) is below
+            every later floor on this chain and can never be merged by it (R1);
+          * cause "cap": while no later selected-chain block has merged any
+            block of past(tip), so past(tip) minus past(selected) has not shrunk.
+        A tip whose parent has a valid entry inherits it: past(tip) contains
+        past(parent), so its merge set contains the parent's (G6).
+        """
+        memo = self._unmergeable_tips
+        entry = memo.get(tip)
+        if entry is not None:
+            if self._memo_entry_valid(tip, entry, chain):
+                return True
+            del memo[tip]
+            return False
+        for parent in self.blocks[tip].parents:
+            parent_entry = memo.get(parent)
+            if parent_entry is not None and self._memo_entry_valid(parent, parent_entry, chain):
+                memo[tip] = list(parent_entry)
+                return True
+        return False
+
+    def _memo_entry_valid(self, tip: str, entry, chain) -> bool:
+        cause, seen_at, pos = entry
+        if pos >= len(chain) or chain[pos] != seen_at:
+            return False  # reorganized away
+        if cause == "depth":
+            return True
+        end = len(chain) - 1
+        if end - pos > self.network.merge_depth:
+            return False  # re-evaluate rather than scan a long chain suffix
+        for index in range(pos + 1, end + 1):
+            for member in self.blocks[chain[index]].merge_set:
+                if self._is_dag_ancestor(member, tip):
+                    return False
+        entry[1], entry[2] = chain[end], end
+        return True
 
     def expected_bits(self, parents: List[str]) -> int:
         if not parents:
@@ -418,14 +515,25 @@ class BlockDAG:
         while len(self._ancestor_cache) > self._ancestor_cache_limit:
             self._ancestor_cache.popitem(last=False)
 
-    def _calculate_merge_set(self, selected_parent_hash: str, parents: List[str]) -> List[str]:
-        """Calculate past(parents) minus past(selected parent), then order deterministically."""
+    def _calculate_merge_set(self, selected_parent_hash: str, parents: List[str],
+                             depth_floor: Optional[int] = None) -> List[str]:
+        """Calculate past(parents) minus past(selected parent), then order deterministically.
+
+        With ``depth_floor`` (depth rules active) the walk stops at the first
+        merge-set member below the floor.  Such a block is rejected by the
+        later merge-depth check anyway, so acceptance is unchanged; this only
+        avoids walking the rest of a long, deeply forked side branch.
+        """
         merge_set: Set[str] = set()
         pending = [parent for parent in parents if parent != selected_parent_hash]
         while pending:
             current = pending.pop()
             if current in merge_set or self._is_dag_ancestor(current, selected_parent_hash):
                 continue
+            if depth_floor is not None and self.blocks[current].blue_score < depth_floor:
+                raise ValueError(
+                    f"Block violates merge depth: {current} is more than "
+                    f"{self.network.merge_depth} blue score below the selected parent")
             merge_set.add(current)
             if len(merge_set) > self.network.max_merge_set_size:
                 raise ValueError("Block merge set exceeds the network consensus limit")
@@ -499,6 +607,12 @@ class BlockDAG:
             raise ValueError("Block already exists")
         if block.chain_id != self.network.chain_id:
             raise ValueError("Block chain_id does not match this node's network")
+        # Exact header types on every local path (internal review J5): a float
+        # version hashes like the integer but is refused by peers.
+        if not all(type(value) is int for value in (block.version, block.bits, block.nonce)):
+            raise ValueError("Block version, bits and nonce must be integers")
+        if type(block.timestamp) not in (int, float) or not math.isfinite(block.timestamp):
+            raise ValueError("Block timestamp must be a finite number")
         if block.version != self.network.block_version:
             raise ValueError(f"Unsupported block version: {block.version}")
         if not block.parents:
@@ -523,16 +637,37 @@ class BlockDAG:
             raise ValueError("Block payload commitment must be 32 bytes")
         if block.payload_hash != transaction_commitment(block.transactions):
             raise ValueError("Block payload commitment does not match its transactions")
+        check_block_input_limit(block.transactions)
         if verify_header_hash and block.compute_hash() != block.hash:
             raise ValueError("Block header was mutated after hashing")
 
-        newest_parent_time = max(self.blocks[parent].timestamp for parent in block.parents)
-        if block.timestamp <= newest_parent_time:
-            raise ValueError("Block timestamp must be greater than every parent timestamp")
-        if block.timestamp > time.time() + self.network.max_future_seconds:
+        # Only the committed millisecond value is compared (internal review
+        # J3): the sub-millisecond fraction is not covered by the hash, so a
+        # relayed copy could otherwise change the verdict.  Every block that
+        # satisfied the earlier float rule (child > parent) satisfies this one.
+        block_ms = timestamp_ms(block.timestamp)
+        newest_parent_ms = max(timestamp_ms(self.blocks[parent].timestamp) for parent in block.parents)
+        if block_ms < newest_parent_ms:
+            raise ValueError("Block timestamp must not be earlier than any parent timestamp")
+        if block_ms > timestamp_ms(time.time() + self.network.max_future_seconds):
             raise ValueError("Block timestamp is too far in the future")
         if not hash_meets_target(bytes.fromhex(block.hash), block.bits, self.network.pow_limit_bits):
             raise ValueError("Block proof of work does not meet target")
+        # After proof of work, for every block, side or chain, before it can
+        # be stored (review J1): the header commits only to transaction IDs,
+        # so fields outside the ID must be canonical and the signatures must
+        # verify context-free.
+        # Not a permanent verdict on the hash: another copy may be valid.
+        for tx in block.transactions:
+            try:
+                # transaction_commitment decodes txids case-insensitively.
+                if type(tx.txid) is not str or len(tx.txid) != 64 or any(
+                    char not in "0123456789abcdef" for char in tx.txid
+                ):
+                    raise ValueError("Non-canonical transaction: txid")
+                check_transaction_canonical(tx)
+            except ValueError as exc:
+                raise ValueError(f"Block contains a non-canonical transaction {tx.txid}: {exc}") from None
 
     def add_block(self, block: DAGBlock, commit_hook=None) -> bool:
         """Validate and atomically apply a block to all in-memory consensus state."""
@@ -952,15 +1087,49 @@ class BlockDAG:
         return True
 
     # ------------------------------------------------------------------
-    # Depth rules (docs/279): merge depth and finality depth.  Both apply
-    # only when configured and only to blocks whose selected parent has
-    # reached the activation blue score; earlier history is untouched.
+    # Depth rules (docs/279, r5).  When configured:
+    #  * R1 merge depth applies to EVERY block, whatever its selected parent.
+    #    A full-history replay with R1 from genesis rejected no historical
+    #    block, so this equals the original activation for existing history
+    #    but leaves no exemption for new blocks built on pre-activation
+    #    parents (internal audit F2).
+    #  * R2 finality protects the CURRENT selected chain once its tip has
+    #    reached the activation blue score; the attacking block's own
+    #    selected parent no longer switches it off (internal audit F1).
     # ------------------------------------------------------------------
-    def _depth_rules_active(self, selected_parent_hash: str) -> bool:
-        network = self.network
-        return (network.depth_rules_activation_blue_score is not None
-                and self.blocks[selected_parent_hash].blue_score
-                >= network.depth_rules_activation_blue_score)
+    def _activation_work(self) -> Optional[int]:
+        recorded = ACTIVATION_WORK.get(self.network.chain_id)
+        if recorded is None or self.network.depth_rules_activation_blue_score is None:
+            return None
+        if self.network.depth_rules_activation_blue_score != recorded[0]:
+            # Fail closed (internal review J8): silently falling back to the
+            # score-only gate would re-open the G3 lock.
+            raise RuntimeError(
+                "Depth-rule activation in the network manifest does not match "
+                "the recorded activation work; refusing to apply finality"
+            )
+        return recorded[1]
+
+    def _finality_active(self) -> bool:
+        """R2 protects the current selected chain once its tip has reached the
+        recorded activation blue work (mainnet), or else the activation blue
+        score.  O(1)."""
+        activation = self.network.depth_rules_activation_blue_score
+        if activation is None or self.selected_tip is None:
+            return False
+        tip = self.blocks[self.selected_tip]
+        work = self._activation_work()
+        if work is not None:
+            # Blue work only grows along a chain, so this is monotone: no
+            # reorganization of a chain past the activation work can switch R2
+            # off (internal review J2: a blue-score condition is not monotone,
+            # a heavier but shorter branch can bring the tip's score back
+            # below the activation score).
+            return tip.blue_work >= work
+        return tip.blue_score >= activation
+
+    def _merge_depth_floor(self, selected_parent_hash: str) -> int:
+        return self.blocks[selected_parent_hash].blue_score - self.network.merge_depth
 
     def _check_merge_depth(self, selected_parent_hash: str, hashes) -> None:
         """Reject a block referencing (or merging) anything older than merge_depth.
@@ -969,7 +1138,7 @@ class BlockDAG:
         old-parent block is refused without a deep DAG traversal, and again
         on the computed merge set.
         """
-        floor = self.blocks[selected_parent_hash].blue_score - self.network.merge_depth
+        floor = self._merge_depth_floor(selected_parent_hash)
         for block_hash in hashes:
             if self.blocks[block_hash].blue_score < floor:
                 raise ValueError(
@@ -1002,7 +1171,7 @@ class BlockDAG:
         more than finality_depth blue score.  Must run on a block that would
         become the new selected tip by a reorganization (its selected parent
         is not the current selected tip)."""
-        if not self._depth_rules_active(block.selected_parent):
+        if not self._finality_active():
             return
         floor = self.blocks[self.selected_tip].blue_score - self.network.finality_depth
         current = block.selected_parent
@@ -1027,12 +1196,14 @@ class BlockDAG:
         )
         selected_parent = self.blocks[selected_parent_hash]
         block.selected_parent = selected_parent_hash
-        depth_rules = self._depth_rules_active(selected_parent_hash)
+        depth_rules = self.network.depth_rules_enabled
         if depth_rules:
             self._check_merge_depth(selected_parent_hash, block.parents)
 
         # 2. Compute the complete merge set and classify it into the K-cluster.
-        block.merge_set = self._calculate_merge_set(selected_parent_hash, block.parents)
+        block.merge_set = self._calculate_merge_set(
+            selected_parent_hash, block.parents,
+            depth_floor=self._merge_depth_floor(selected_parent_hash) if depth_rules else None)
         if depth_rules:
             self._check_merge_depth(selected_parent_hash, block.merge_set)
         (
@@ -1054,7 +1225,7 @@ class BlockDAG:
 
     def get_tips(self) -> List[str]:
         if len(self.tips) <= self.network.max_parents and not (
-                self.selected_tip in self.tips and self._depth_rules_active(self.selected_tip)):
+                self.selected_tip in self.tips and self.network.depth_rules_enabled):
             return list(self.tips)
         # Keep generic block construction aligned with the mining-template tip
         # cleanup policy.  The selected tip anchors consensus; remaining parent
@@ -1069,7 +1240,7 @@ class BlockDAG:
             ),
         )
         selected = [self.selected_tip] if self.selected_tip in self.tips else []
-        if selected and self._depth_rules_active(self.selected_tip):
+        if selected and self.network.depth_rules_enabled:
             return self._depth_safe_parents(self.selected_tip, sorted_others)
         remaining_slots = self.network.max_parents - len(selected)
         return selected + sorted_others[:remaining_slots]

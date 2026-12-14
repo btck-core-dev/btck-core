@@ -103,16 +103,17 @@ class MergeDepth(unittest.TestCase):
         del side_old, side_ok
 
     def test_old_member_in_merge_set_rejected_even_with_recent_parents(self):
-        c = Chain(merge_depth=3, finality_depth=6, activation=10**9)  # inactive while building
+        c = Chain()  # depth rules not configured while building
         g = c.dag.genesis_hash
         a = c.add([g]).hash
         old_side = c.add([a]).hash                       # blue_score 2
         main = c.extend(a, 6)                            # blue_score 7
         chain = c.dag.get_selected_parent_chain(main)
         lower = next(h for h in chain if c.score(h) == c.score(main) - 3)
-        recent = c.add([lower, old_side]).hash  # merges old_side (allowed: inactive); less work than main
+        recent = c.add([lower, old_side]).hash  # merges old_side (no rules yet); less work than main
         self.assertEqual(c.dag.selected_tip, main)
-        c.dag.network = replace(c.dag.network, depth_rules_activation_blue_score=0)
+        c.dag.network = replace(c.dag.network, merge_depth=3, finality_depth=6,
+                                depth_rules_activation_blue_score=0)
         self.assertGreaterEqual(c.score(recent), c.score(main) - 3)  # the parent itself is recent
         before = c.snapshot()
         bad = c.mine([main, recent])
@@ -120,22 +121,37 @@ class MergeDepth(unittest.TestCase):
             c.dag.add_block(bad)
         self.assertEqual(c.snapshot(), before)
 
-    def test_activation_boundary(self):
-        c = Chain(merge_depth=3, finality_depth=6, activation=10**9)
+    def test_merge_depth_applies_whatever_the_selected_parent(self):
+        # r5 (internal audit F2): R1 applies to every block once configured,
+        # including a NEW block built on a pre-activation selected parent.
+        c = Chain(merge_depth=3, finality_depth=6, activation=20)
         g = c.dag.genesis_hash
-        a = c.add([g]).hash
-        old = c.add([a]).hash
-        main = c.extend(a, 7)
-        act = c.score(main)
-        # selected parent blue score one below activation: rule not applied
-        c.dag.network = replace(c.dag.network, depth_rules_activation_blue_score=act + 1)
-        c.add([main, old])
-        main2 = c.dag.selected_tip
-        old2 = c.add([a]).hash
-        # selected parent at activation: rule applies
-        c.dag.network = replace(c.dag.network, depth_rules_activation_blue_score=c.score(main2))
+        main = [g]
+        for _ in range(30):
+            main.append(c.add([main[-1]]).hash)
+        self.assertLess(c.score(main[15]), 20)
+        before = c.snapshot()
         with self.assertRaisesRegex(ValueError, "merge depth"):
-            c.dag.add_block(c.mine([main2, old2]))
+            c.dag.add_block(c.mine([main[15], main[2]]))
+        self.assertEqual(c.snapshot(), before)
+        with self.assertRaisesRegex(ValueError, "merge depth"):
+            c.dag.add_block(c.mine([c.dag.selected_tip, main[5]]))
+        side = c.add([main[15]]).hash  # a plain pre-activation fork is still a valid block
+        self.assertIn(side, c.dag.tips)
+        self.assertNotIn(side, c.dag.get_mining_parents())  # but never merged by templates
+
+    def test_full_history_with_rules_equals_activation(self):
+        # Blocks that satisfy R1 are unaffected by where activation lies.
+        results = []
+        for activation in (0, 10, 10**9):
+            c = Chain(merge_depth=3, finality_depth=6, activation=activation)
+            g = c.dag.genesis_hash
+            a = c.add([g]).hash
+            tip = c.extend(a, 8)
+            side = c.add([c.dag.get_selected_parent_chain(tip)[-3]]).hash
+            c.add([tip, side])
+            results.append(c.dag.selected_tip is not None and len(c.dag.blocks))
+        self.assertEqual(len(set(results)), 1)
 
 
 class Finality(unittest.TestCase):
@@ -208,6 +224,52 @@ class Finality(unittest.TestCase):
             r.replay_block(fresh)
 
 
+class FinalityDefendsCurrentChain(unittest.TestCase):
+    """r5 (internal audit F1): R2 is switched on by the defended selected
+    chain, not by the attacking block's own selected parent."""
+
+    def attack(self, activation, honest=82, fork=40, fin=6):
+        c = Chain(merge_depth=3, finality_depth=fin, activation=activation)
+        main = [c.dag.genesis_hash]
+        for _ in range(honest):
+            main.append(c.add([main[-1]]).hash)
+        honest_tip = c.dag.selected_tip
+        # Compressed timestamps: the DAA raises difficulty, so a shorter branch
+        # forked far below the tip can carry more blue work.
+        tip, ts, outcome = main[fork], c.dag.blocks[main[fork]].timestamp, None
+        for _ in range(honest):
+            ts += 0.001
+            block = mine_block(c.dag, parents=[tip], timestamp=ts, coinbase_output=COINBASE,
+                               nonce=c.nonce)
+            c.nonce = block.nonce + 1
+            before = c.snapshot()
+            try:
+                c.dag.add_block(block)
+            except ValueError as exc:
+                self.assertIn("finality", str(exc))
+                self.assertEqual(c.snapshot(), before)
+                outcome = "rejected"
+                break
+            tip = block.hash
+            if c.dag.selected_tip == tip:
+                outcome = "reorganized"
+                break
+        return c, honest_tip, outcome
+
+    def test_fork_below_activation_cannot_reorg_past_finality(self):
+        # Every attacker selected parent stays below activation (74); the
+        # honest tip (82) is past activation + finality.  (Without the r5 fix
+        # the 27th attacker block reorganizes 42 blue score.)
+        c, honest_tip, outcome = self.attack(activation=74)
+        self.assertEqual(outcome, "rejected")
+        self.assertEqual(c.dag.selected_tip, honest_tip)
+
+    def test_before_tip_reaches_activation_reorg_is_allowed(self):
+        c, honest_tip, outcome = self.attack(activation=10**6)
+        self.assertEqual(outcome, "reorganized")
+        self.assertNotEqual(c.dag.selected_tip, honest_tip)
+
+
 class Templates(unittest.TestCase):
     def test_template_skips_too_old_tips_and_mines_valid_block(self):
         c = Chain(merge_depth=3, finality_depth=6, activation=0)
@@ -222,6 +284,238 @@ class Templates(unittest.TestCase):
         self.assertIn(fresh_tip, parents)
         self.assertEqual(set(c.dag.get_tips()), set(parents))
         c.add(parents)
+
+    def _count_walks(self, dag):
+        calls = []
+        real = dag._calculate_merge_set
+
+        def counting(sp, parents, depth_floor=None):
+            calls.append(tuple(parents))
+            return real(sp, parents, depth_floor=depth_floor)
+
+        dag._calculate_merge_set = counting
+        return calls
+
+    def test_unmergeable_tip_is_not_rewalked_for_each_template(self):
+        # F4/G6: a side tip above the floor whose branch reaches below it is
+        # walked once; later templates, new honest blocks and new attacker
+        # blocks extending that branch reuse (inherit) the verdict.
+        c = Chain(merge_depth=3, finality_depth=6, activation=0)
+        g = c.dag.genesis_hash
+        a = c.add([g]).hash
+        main = c.extend(a, 2)
+        side = c.extend(main, 1)          # forks off the chain early
+        main = c.extend(main, 10)         # blue score 13, floor 10
+        side = c.extend(side, 6)          # side tip blue score 10: at the floor
+        self.assertEqual(c.dag.selected_tip, main)
+        self.assertGreaterEqual(c.score(side), c.score(main) - 3)
+        calls = self._count_walks(c.dag)
+        self.assertNotIn(side, c.dag.get_mining_parents())
+        self.assertEqual(c.dag._unmergeable_tips[side][0], "depth")
+        self.assertTrue([p for p in calls if side in p])
+        calls.clear()
+        main = c.extend(main, 1)          # honest block: verdict reused
+        self.assertNotIn(side, c.dag.get_mining_parents())
+        side2 = c.add([side]).hash        # attacker extends the branch: inherited
+        self.assertNotIn(side2, c.dag.get_mining_parents())
+        self.assertIn(side2, c.dag._unmergeable_tips)
+        # (block admission itself walks [side]; only template trials pair the
+        # selected tip with a side tip)
+        self.assertFalse([p for p in calls if len(p) > 1 and (side in p or side2 in p)])
+        # A memo entry from a chain that was reorganized away is not trusted.
+        c.dag._unmergeable_tips[side2] = ["depth", "ff" * 32, 1]
+        calls.clear()
+        self.assertNotIn(side2, c.dag.get_mining_parents())
+        self.assertTrue([p for p in calls if side2 in p])
+
+    def test_cap_verdict_is_dropped_when_the_chain_merges_part_of_the_branch(self):
+        # G5: [S, T] over the merge-set cap; a later chain block merges part of
+        # T's branch, so [B, T] becomes valid and must be offered again.
+        c = Chain(merge_depth=50, finality_depth=200, activation=0)
+        c.dag.network = replace(c.dag.network, max_merge_set_size=4)
+        g = c.dag.genesis_hash
+        main = [g]
+        for _ in range(14):
+            main.append(c.add([main[-1]]).hash)
+        side = [main[3]]
+        for _ in range(6):
+            side.append(c.add([side[-1]]).hash)
+        T, S = side[-1], c.dag.selected_tip
+        self.assertNotIn(T, c.dag.get_mining_parents())
+        self.assertEqual(c.dag._unmergeable_tips[T][0], "cap")
+        B = c.add([S, side[3]]).hash
+        self.assertEqual(c.dag.selected_tip, B)
+        parents = c.dag.get_mining_parents()
+        self.assertIn(T, parents)
+        c.add(parents)
+
+
+class ActivationWork(unittest.TestCase):
+    """r7 (internal reviews G3/H1): R2 protects the selected chain only once
+    its tip has the blue work of the activation block, recorded in code.  Not
+    a validity rule.  A lower-work fork that reaches the activation blue score
+    cannot lock a syncing node, and since blue work only grows along a chain,
+    no reorganization (e.g. of the activation block itself) switches R2 off."""
+
+    ACT = 30
+
+    def setUp(self):
+        from node import blockdag as bd
+        self.bd = bd
+        self.saved = dict(bd.ACTIVATION_WORK)
+        self.addCleanup(lambda: (bd.ACTIVATION_WORK.clear(), bd.ACTIVATION_WORK.update(self.saved)))
+
+    def honest_and_low(self):
+        # Simnet blocks all carry the same work, so a lower-work fork is
+        # modelled by recording the activation work a little above the low
+        # branch's tip (on mainnet: a fork mined at a lower difficulty).
+        src = Chain(merge_depth=3, finality_depth=6, activation=self.ACT)
+        g = src.dag.genesis_hash
+        honest = []
+        tip, ts = g, src.t
+        for _ in range(45):
+            ts += 0.05
+            block = mine_block(src.dag, parents=[tip], timestamp=ts, coinbase_output=COINBASE,
+                               nonce=src.nonce)
+            src.nonce = block.nonce + 1
+            self.assertTrue(src.dag.add_block(block))
+            tip = block.hash
+            honest.append(block)
+        low_src = Chain(merge_depth=3, finality_depth=6, activation=self.ACT)
+        low_src.nonce = src.nonce
+        low, tip = [], g
+        for i in range(34):
+            block = mine_block(low_src.dag, parents=[tip], timestamp=low_src.t + 0.5 + 60 * i,
+                               coinbase_output=COINBASE, nonce=low_src.nonce)
+            low_src.nonce = block.nonce + 1
+            self.assertTrue(low_src.dag.add_block(block))
+            low.append(block)
+            tip = block.hash
+        activation_block = next(b for b in honest if b.blue_score == len(low) + 2)
+        self.assertGreaterEqual(low[-1].blue_score, self.ACT)
+        self.assertLess(low[-1].blue_work, activation_block.blue_work)
+        self.bd.ACTIVATION_WORK[src.dag.network.chain_id] = (self.ACT, activation_block.blue_work)
+        return src.dag.network, honest, low, activation_block
+
+    @staticmethod
+    def fresh(b):
+        return type(b)(parents=b.parents, timestamp=b.timestamp, bits=b.bits, nonce=b.nonce,
+                       coinbase_output=b.coinbase_output, transactions=b.transactions,
+                       version=b.version, chain_id=b.chain_id)
+
+    def node(self, network):
+        dag = new_dag()
+        dag.network = network
+        return dag
+
+    def feed_low_then_honest(self, node, honest, low):
+        for b in low:                      # served first by a malicious peer
+            node.add_block(self.fresh(b))
+        locked = node.selected_tip
+        for b in honest:
+            if all(p in node.blocks for p in b.parents):
+                node.add_block(self.fresh(b))
+        return locked
+
+    def test_lower_work_branch_cannot_lock_a_syncing_node(self):
+        network, honest, low, _ = self.honest_and_low()
+        node = self.node(network)
+        locked = self.feed_low_then_honest(node, honest, low)
+        self.assertGreaterEqual(node.blocks[locked].blue_score, self.ACT)   # low branch reached A
+        self.assertEqual(node.selected_tip, honest[-1].hash)               # honest chain adopted
+        self.assertTrue(node._finality_active())
+        replay = self.node(network)
+        for b in low + honest:
+            replay.replay_block(self.fresh(b))
+        self.assertEqual(replay.selected_tip, honest[-1].hash)
+
+    def test_without_recorded_work_the_lock_in_exists(self):
+        network, honest, low, _ = self.honest_and_low()
+        self.bd.ACTIVATION_WORK.pop(network.chain_id)
+        node = self.node(network)
+        with self.assertRaisesRegex(ValueError, "finality"):
+            self.feed_low_then_honest(node, honest, low)
+
+    def test_side_blocks_reaching_activation_stay_valid(self):
+        network, honest, low, _ = self.honest_and_low()
+        node = self.node(network)
+        for b in honest:
+            node.add_block(self.fresh(b))
+        parent = honest[self.ACT - 2]      # blue score ACT - 1, below the activation work
+        side = mine_block(node, parents=[parent.hash], timestamp=honest[-1].timestamp + 1,
+                          coinbase_output=COINBASE, nonce=10**6)
+        self.assertTrue(node.add_block(side))
+        self.assertGreaterEqual(node.blocks[side.hash].blue_score, self.ACT)
+
+    def deep_attack(self, node, honest, start):
+        tip, ts = honest[start].hash, honest[start].timestamp
+        for _ in range(80):
+            ts += 0.001
+            block = mine_block(node, parents=[tip], timestamp=ts, coinbase_output=COINBASE,
+                               nonce=2 * 10**6)
+            node.add_block(block)
+            tip = block.hash
+
+    def test_chain_past_activation_work_keeps_finality(self):
+        network, honest, low, _ = self.honest_and_low()
+        node = self.node(network)
+        for b in honest:
+            node.add_block(self.fresh(b))
+        self.assertTrue(node._finality_active())
+        with self.assertRaisesRegex(ValueError, "finality"):
+            self.deep_attack(node, honest, 9)
+        self.assertEqual(node.selected_tip, honest[-1].hash)
+
+    def test_reorganizing_the_activation_block_away_keeps_finality(self):
+        # H1: a short heavier branch on the activation block's parent becomes
+        # the selected chain (shallow reorg, allowed); honest blocks then merge
+        # the activation block as a side block.  R2 must stay on.
+        network, honest, low, act = self.honest_and_low()
+        node = self.node(network)
+        cut = act.blue_score + 2
+        for b in honest[:cut]:
+            node.add_block(self.fresh(b))
+        parent = act.selected_parent
+        tip, ts = parent, node.blocks[parent].timestamp
+        branch = []
+        for _ in range(4):
+            ts += 0.001
+            block = mine_block(node, parents=[tip], timestamp=ts, coinbase_output=COINBASE, nonce=3 * 10**6)
+            node.add_block(block)
+            tip = block.hash
+            branch.append(tip)
+        self.assertIn(tip, node.virtual_selected_parent_chain)
+        self.assertNotIn(act.hash, node.virtual_selected_parent_chain)
+        for _ in range(12):
+            parents = node.get_mining_parents()
+            ts = max(node.blocks[p].timestamp for p in parents) + 0.05
+            node.add_block(mine_block(node, parents=parents, timestamp=ts,
+                                      coinbase_output=COINBASE, nonce=4 * 10**6))
+        self.assertNotIn(act.hash, node.virtual_selected_parent_chain)
+        self.assertTrue(node._finality_active())
+        start = node.virtual_selected_parent_chain[5]
+        tip, ts2 = start, node.blocks[start].timestamp
+        with self.assertRaisesRegex(ValueError, "finality"):
+            for _ in range(120):
+                ts2 += 0.0001
+                block = mine_block(node, parents=[tip], timestamp=ts2, coinbase_output=COINBASE,
+                                   nonce=5 * 10**6)
+                node.add_block(block)
+                tip = block.hash
+
+    def test_activation_mismatch_fails_closed(self):
+        # Internal review J8: a manifest whose activation differs from the
+        # recorded score must not silently fall back to the score-only gate.
+        network, honest, low, act = self.honest_and_low()
+        self.bd.ACTIVATION_WORK[network.chain_id] = (self.ACT + 1, act.blue_work)
+        with self.assertRaises(RuntimeError):
+            self.node(network)._activation_work()
+
+    def test_mainnet_activation_work_matches_manifest(self):
+        net = load_network("mainnet", Path("params/networks/mainnet.json"))
+        score, work = self.bd.ACTIVATION_WORK[net.chain_id]
+        self.assertEqual(score, net.depth_rules_activation_blue_score)
+        self.assertEqual(work, 107523620328213491704)
 
 
 class Manifest(unittest.TestCase):

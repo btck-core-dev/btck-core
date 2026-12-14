@@ -10,8 +10,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 from node.blockdag import BlockDAG
 from node.utxo_set import UTXOEntry, UTXOSet, TrackedUTXODict
-from privacy.stealth_address import StealthKeyPair
-from privacy.wallet_engine import StealthTransaction, StealthWallet, TxInput, TxOutput
+from privacy.stealth_address import StealthKeyPair, _G, _point_mul, _pubkey_to_bytes
+from privacy.wallet_engine import StealthTransaction, StealthWallet, TxInput, TxOutput, schnorr_sign
 from tests.pow_helpers import mine_block
 
 
@@ -288,14 +288,17 @@ class TestUTXOAtomicity(unittest.TestCase):
     def test_failed_reorg_restores_every_consensus_view(self):
         dag = BlockDAG(network="simnet")
         genesis_time = dag.blocks[dag.genesis_hash].timestamp
+        # Correctly signed (blocks with bad signatures are refused before
+        # storage since internal review J1), but it spends an output that
+        # does not exist, so applying the side branch fails mid-reorg.
+        spend_key = 0x2468ACE
         invalid_tx = StealthTransaction(
             version=1,
             inputs=[TxInput(
                 prev_txid="ee" * 32,
                 prev_vout=0,
                 amount_satk=100,
-                P_onetime_hex=COINBASE_A[1].hex(),
-                signature_hex="00" * 64,
+                P_onetime_hex=_pubkey_to_bytes(_point_mul(spend_key, _G)).hex(),
             )],
             outputs=[TxOutput(
                 amount_satk=90,
@@ -304,6 +307,9 @@ class TestUTXOAtomicity(unittest.TestCase):
             )],
             lock_time=0,
         )
+        invalid_tx.inputs[0].signature_hex = schnorr_sign(
+            spend_key, invalid_tx.compute_sighash(), b"\x03" * 32
+        ).hex()
         invalid_tx.finalize()
         side = mine_block(
             dag,

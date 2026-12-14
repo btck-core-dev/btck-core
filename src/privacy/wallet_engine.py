@@ -221,6 +221,86 @@ def transaction_from_dict(payload: dict) -> StealthTransaction:
         raise ValueError("Transaction ID does not match canonical transaction contents")
     return tx
 
+_LOWER_HEX = frozenset("0123456789abcdef")
+
+
+def _is_lower_hex(value, length=None) -> bool:
+    return (
+        type(value) is str
+        and len(value) % 2 == 0
+        and (length is None or len(value) == length)
+        and all(char in _LOWER_HEX for char in value)
+    )
+
+
+def _is_plain_int(value) -> bool:
+    return type(value) is int
+
+
+def check_transaction_canonical(tx: "StealthTransaction", *, verify_signatures: bool = True) -> None:
+    """Context-free checks that make a transaction non-malleable (review J1).
+
+    The block commits to transaction IDs only, and the ID covers the sighash,
+    which leaves the signatures, the memo and the letter case of hex fields
+    uncommitted.  These checks make every uncommitted field either canonical
+    or irrelevant, so any copy that passes them gets the same verdict on every
+    node:
+
+    - hex fields are lowercase, so a decoded value has exactly one spelling;
+    - numeric fields are plain integers;
+    - every input carries a valid BIP-340 signature for the transaction's
+      sighash under the input's own key (``P_onetime_hex``, committed).  At
+      application that key must equal the spent output's key, so a copy that
+      passes here can never fail the ledger's signature check;
+    - ``recipient_tag`` is a string; it is not committed and is never used
+      by consensus or stored in the ledger.
+
+    ``verify_signatures=False`` skips only the signature step.  It is used by
+    the ledger check, which verifies the same signature against the spent
+    output's key (equal to the input key), and for P2P orphans, whose
+    signatures are verified at admission once the DAA has fixed the block's
+    difficulty (review K1).  Raises ValueError on the first violation.
+    """
+    if not (_is_plain_int(tx.version) and _is_plain_int(tx.lock_time)):
+        raise ValueError("Non-canonical transaction: version and lock_time must be integers")
+    if not isinstance(tx.inputs, list) or not isinstance(tx.outputs, list):
+        raise ValueError("Non-canonical transaction: inputs and outputs must be lists")
+    sighash = None
+    for inp in tx.inputs:
+        prev = inp.prev_txid
+        if type(prev) is not str:
+            raise ValueError("Non-canonical transaction: prev_txid")
+        if len(prev) == 64 and all(char in "0123456789abcdefABCDEF" for char in prev):
+            if not _is_lower_hex(prev, 64):
+                raise ValueError("Non-canonical transaction: prev_txid must be lowercase hex")
+        elif not prev.startswith(("cb_", "eco_", "vesting_")) or not prev.isascii():
+            raise ValueError("Non-canonical transaction: prev_txid")
+        if not (_is_plain_int(inp.prev_vout) and inp.prev_vout >= 0):
+            raise ValueError("Non-canonical transaction: prev_vout")
+        if not (_is_plain_int(inp.amount_satk) and inp.amount_satk >= 0):
+            raise ValueError("Non-canonical transaction: input amount")
+        if not _is_lower_hex(inp.P_onetime_hex, 66):
+            raise ValueError("Non-canonical transaction: input key")
+        if not _is_lower_hex(inp.signature_hex, 128):
+            raise ValueError("Non-canonical transaction: signature encoding")
+        if not verify_signatures:
+            continue
+        if sighash is None:
+            sighash = tx.compute_sighash()
+        if not schnorr_verify(bytes.fromhex(inp.P_onetime_hex), sighash, bytes.fromhex(inp.signature_hex)):
+            raise ValueError("Non-canonical transaction: input signature does not verify")
+    for out in tx.outputs:
+        if not _is_plain_int(out.amount_satk):
+            raise ValueError("Non-canonical transaction: output amount")
+        if not all(
+            _is_lower_hex(key, 66) and key[:2] in ("02", "03")
+            for key in (out.R_ephem_hex, out.P_onetime_hex)
+        ):
+            raise ValueError("Non-canonical transaction: output keys must be compressed lowercase hex")
+        if type(out.recipient_tag) is not str:
+            raise ValueError("Non-canonical transaction: recipient_tag")
+
+
 class StealthWallet:
     def __init__(self, keypair: Optional[StealthKeyPair] = None, name: str = "default"):
         self.keypair = keypair or StealthKeyPair()
@@ -426,6 +506,8 @@ class StealthWallet:
             raise ValueError("invoice output keys must be hexadecimal") from exc
         if _bytes_to_pubkey(r_bytes) is None or _bytes_to_pubkey(p_bytes) is None:
             raise ValueError("invoice output keys must be valid compressed secp256k1 points")
+        # Nodes accept only lowercase hex (internal review J1/K4).
+        R_ephem_hex, P_onetime_hex = r_bytes.hex(), p_bytes.hex()
 
         available_utxos = [
             utxo for utxo in self.utxos
