@@ -1,6 +1,6 @@
-# BTC-K persistent exchange wallet RPC candidate
+# BTC-K persistent exchange wallet RPC
 
-Status: isolated implementation and simnet acceptance candidate. Mainnet activation, real funds, exchange acceptance and public release are not approved by this document. The dedicated mainnet `standalone_exchange_wallet=false` release gate remains enforced pending deployment qualification. The separate `exchange_adapter=false` flag belongs to the retired in-node adapter and must remain false. Neither feature flag changes the consensus fingerprint.
+Status: enabled on mainnet for exchange integration since 3.2.16 (`standalone_exchange_wallet=true` in the mainnet manifest). Each operator qualifies its own deployment (see `docs/exchange_wallet_rollout.md`) before handling customer funds. The separate `exchange_adapter=false` flag belongs to the retired in-node adapter and must remain false. Neither feature flag changes the consensus fingerprint.
 
 ## Implemented behavior
 

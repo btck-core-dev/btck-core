@@ -389,24 +389,35 @@ asyncio.run(main())
         with self.assertRaises(ValueError):ExchangeWallet(self.path,'wrong-password-123',self.rpc,network='simnet',min_confirmations=1)
         with self.assertRaises(ValueError):ExchangeWallet(self.path,PASSWORD,self.rpc,network='simnet',min_confirmations=2)
         self.wallet=ExchangeWallet(self.path,PASSWORD,self.rpc,network='simnet',min_confirmations=1)
+        from dataclasses import replace
+        from config.network import load_network
+        mainnet = load_network('mainnet')
+        disabled = replace(mainnet, features={**mainnet.features, 'standalone_exchange_wallet': False})
         with self.assertRaises(DisabledFeatureError):
-            ExchangeWallet(self.path.parent/'mainnet.db',PASSWORD,self.rpc,network='mainnet',min_confirmations=1500,create=True)
+            ExchangeWallet(self.path.parent/'mainnet.db',PASSWORD,self.rpc,network=disabled,min_confirmations=1500,create=True)
+        self.assertFalse((self.path.parent/'mainnet.db').exists())
 
     async def test_standalone_mainnet_capability_is_independent_of_retired_adapter(self):
         from dataclasses import replace
         from config.network import load_network
         from unittest.mock import patch
         original = load_network('mainnet')
-        enabled = replace(original, features={**original.features, 'standalone_exchange_wallet': True})
-        self.assertFalse(enabled.feature_enabled('exchange_adapter'))
-        self.assertEqual(enabled.consensus_fingerprint, original.consensus_fingerprint)
+        # 3.2.16: the checked-in mainnet manifest enables the standalone wallet;
+        # the retired in-node adapter stays off and the fingerprint is unchanged.
+        self.assertTrue(original.feature_enabled('standalone_exchange_wallet'))
+        self.assertFalse(original.feature_enabled('exchange_adapter'))
+        self.assertEqual(original.consensus_fingerprint,
+                         'a050895ab227f67bffd2d495468b3d2f9763ff5a352b8c3fdf7392f6d78ec792')
+        disabled = replace(original, features={**original.features, 'standalone_exchange_wallet': False})
+        self.assertEqual(disabled.consensus_fingerprint, original.consensus_fingerprint)
         # Only constructor/policy behavior: never connect to a mainnet node or
-        # use an actual wallet, and do not open the checked-in release gate.
+        # use an actual wallet.
         with patch('exchange_wallet.wallet.WalletStore', side_effect=RuntimeError('constructor-gate-passed')):
             with self.assertRaisesRegex(RuntimeError, 'constructor-gate-passed'):
                 ExchangeWallet(self.path.parent/'unused.db', PASSWORD, self.rpc,
-                               network=enabled, min_confirmations=1500, create=True)
-        retired_only = replace(original, features={**original.features, 'exchange_adapter': True})
+                               network='mainnet', min_confirmations=1500, create=True)
+        retired_only = replace(original, features={**original.features, 'exchange_adapter': True,
+                                                   'standalone_exchange_wallet': False})
         with self.assertRaises(DisabledFeatureError):
             ExchangeWallet(self.path.parent/'retired.db', PASSWORD, self.rpc,
                            network=retired_only, min_confirmations=1500, create=True)

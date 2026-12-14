@@ -1,10 +1,10 @@
 # BTC-K exchange integration contract
 
-Updated 2026-11-12. This replaces the obsolete September prototype guide.
-The node is live on mainnet. The new independent exchange wallet has passed
-isolated software acceptance; deployment, actual mainnet business acceptance
-and exchange review remain pending. Do not interpret the old in-node adapter
-flag as the capability flag for this new wallet.
+Updated 2026-12-14 (3.2.16). This replaces the obsolete September prototype
+guide. The node is live on mainnet, and the independent exchange wallet is
+enabled on mainnet for exchange integration. Each exchange deploys and
+qualifies the wallet on its own infrastructure following this contract. Do not
+interpret the old in-node adapter flag as the capability flag for this wallet.
 
 ## Asset and services
 
@@ -17,7 +17,7 @@ flag as the capability flag for this new wallet.
 | Node | Public P2P; authenticated loopback JSON-RPC, default 16110 `/rpc` |
 | Wallet | Separate key-holding process; authenticated loopback JSON-RPC, default 16112 `/` |
 | Legacy adapter | Retired; always returns an error; never enable for exchange custody |
-| Standalone release gate | `features.standalone_exchange_wallet`; currently false pending rollout |
+| Standalone wallet gate | `features.standalone_exchange_wallet`; enabled (`true`) on mainnet since 3.2.16 |
 
 No bridge, wrapped token, DEX market, exchange price feed or full Bitcoin Core
 compatibility is included in this contract. The backend node never receives
@@ -97,8 +97,8 @@ Software acceptance includes non-mining submission, remote mining and a third
 observer's receipt in isolated native networks. Capacity measurements using
 synthetic database rows are storage tests, not real mainnet replay or an
 exchange throughput guarantee. Actual host catch-up, service lifecycle,
-restore/reconciliation and approved small-value mainnet transfers must have
-separate evidence before the readiness declaration changes.
+restore/reconciliation and small-value mainnet transfers should be qualified
+by each operator on its own deployment before handling customer funds.
 
 Publish the actual source, reproducible install instructions, exact release
 commit and hashes together with accurate capabilities. Exchange approval and

@@ -42,8 +42,9 @@ The standalone command is `PYTHONPATH=src python3 -m exchange_wallet.server`.
 Required options are `--wallet`, `--password-file`, `--rpc-token-file`,
 `--node-url`, `--network`, `--min-confirmations`; configure `--node-token-file`
 for the authenticated backend and an explicit `--fee-satk` policy. Use the
-separate wallet port (default 16112), not the node's RPC port. The checked-in
-mainnet standalone gate stays closed until the rollout evidence is approved.
+separate wallet port (default 16112), not the node's RPC port. The mainnet
+standalone gate is enabled since 3.2.16; complete the qualification below on
+your own deployment before handling customer funds.
 
 Qualify process crash/restart, denied second writer, credential permissions,
 node loss, long-gap catch-up and consistent backup/restore. Restored copies must

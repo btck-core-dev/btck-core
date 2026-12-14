@@ -1,8 +1,10 @@
-# BTC-K exchange integration contract — isolated candidate
+# BTC-K exchange integration contract
 
-This service is not qualified for mainnet custody. Deployment, signer authority,
-capacity and actual exchange acceptance remain open. See README.md, JOURNAL.md
-and RECOVERY.md for the exact service and reconciliation contracts.
+The standalone wallet is enabled on mainnet for exchange integration since
+3.2.16. Each operator qualifies its own deployment, signer custody and capacity
+before handling customer funds (see `docs/exchange_wallet_rollout.md`). See
+README.md, JOURNAL.md and RECOVERY.md for the exact service and reconciliation
+contracts.
 
 ## Amounts and fees
 

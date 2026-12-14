@@ -50,7 +50,7 @@ BTCK_NETWORK=mainnet ./scripts/start_node.sh
 - P2P 在握手完成前拒绝其他消息，并限制消息、peer 和 orphan 数量。
 - Docker 构建上下文排除 secrets/data/wallet，容器使用非 root、只读根文件系统和最小权限。
 
-## 尚未解除的主网上线阻断项
+## 主网上线前清单（历史记录；主网已于 2026-10 在 checkpoint #271,828 后公开运行）
 
 - 匿名服务器 TLS、系统防火墙、日志/监控、备份恢复和多节点长时间 soak；
 - BIP-340 官方向量、GHOSTDAG 蓝红分类、虚拟蓝块发行顺序及并发交易 acceptance data 已加入回归；独立外审、长稳测试和大规模敌对拓扑性能验证仍未完成；
@@ -61,4 +61,4 @@ BTCK_NETWORK=mainnet ./scripts/start_node.sh
 
 ## 危险功能开关
 
-DEVNET/TESTNET manifest 只启用已经节点化的 `stratum`。`ai_payments`、`web_wallet_send`、`dex`、`bridge` 和 `exchange_adapter` 均为 `false`；mainnet 连 manifest 本身也保持 release-locked。
+DEVNET/TESTNET manifest 只启用已经节点化的 `stratum`。`ai_payments`、`web_wallet_send`、`dex`、`bridge` 和 `exchange_adapter` 均为 `false`。MAINNET manifest 已批准发布，启用 `stratum`，并自 3.2.16 起启用独立交易所钱包 `standalone_exchange_wallet`；其余危险开关仍为 `false`。

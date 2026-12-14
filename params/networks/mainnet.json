@@ -70,6 +70,6 @@
     "dex": false,
     "bridge": false,
     "exchange_adapter": false,
-    "standalone_exchange_wallet": false
+    "standalone_exchange_wallet": true
   }
 }

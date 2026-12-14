@@ -13,7 +13,7 @@ BTC-K Core 包含 Python BlockDAG 节点、kHeavyHash PoW、网络隔离、持�
 - 节点是高度、发行、奖池和 UTXO 的唯一权威；Stratum 保存独立的份额、分配和付款账本；该账本不能替代节点共识。
 - CLI 在本地扫描公开 UTXO、本地签名，再向节点提交真实交易。
 - 网页钱包只读；浏览器密钥生成和“随机 TXID 假广播”已关闭。
-- AI 付费、DEX、桥和旧内嵌交易所适配器仍关闭。独立持久钱包已实现普通充值、真实签名提现和交易P2P中继；主网启用仍须通过独立部署验收，详见[钱包说明](src/exchange_wallet/README.md)。
+- AI 付费、DEX、桥和旧内嵌交易所适配器仍关闭。独立持久钱包已实现普通充值、真实签名提现和交易P2P中继，自 3.2.16 起在主网开放供交易所接入，各交易所按接入规范在自己的环境部署验收，详见[钱包说明](src/exchange_wallet/README.md)。
 - 仓库中的历史测试密钥已视为泄露且永久仅限测试，绝不能复用于未来主网。
 
 更详细的约束见 [网络与共识安全说明](docs/network_and_consensus_safety.md)。
@@ -57,7 +57,7 @@ bin/btck-cli --rpc-token "$BTCK_RPC_TOKEN" transfer miner_wallet.json \
 bin/btck-cli status <txid>
 ```
 
-离线签名使用 `transfer --offline`，随后在联网机器使用 `broadcast <tx.json>`。签名格式现为 64 字节 BIP-340（x-only 公钥语义、tagged hash、偶数 Y 归一化），并由官方向量回归；该签名格式的测试不等于新交易所钱包的生产部署验收。
+离线签名使用 `transfer --offline`，随后在联网机器使用 `broadcast <tx.json>`。签名格式现为 64 字节 BIP-340（x-only 公钥语义、tagged hash、偶数 Y 归一化），并由官方向量回归。交易所钱包的部署与验收步骤见[交易所集成规范](docs/exchange_listing_package.md)。
 
 ## Docker DEVNET
 
@@ -81,7 +81,7 @@ git diff --check
 - Stage-A Guardian 不授权开放公网 P2P、矿池或钱包下载。
 - 公网开放只发布 checkpoint 绑定的最新节点；不发布、不镜像、不支持 pre-genesis RC 或 P2P 1.1.x 旧节点。新加入者必须直接使用统一的 P2P 1.2.0 节点和批准后的 Stage-B manifest。
 - 旧节点制品不得作为回退包；回退只能使用同一公网协议和同一 consensus fingerprint 下经过签名验证的前一正式版本。
-- L2 AI 结算、DEX、wBTCK、桥和旧内嵌交易所适配保持关闭。独立钱包使用独立的 `standalone_exchange_wallet` 发布门槛，不应通过打开旧适配器来启用。
+- L2 AI 结算、DEX、wBTCK、桥和旧内嵌交易所适配保持关闭。独立钱包使用独立的 `standalone_exchange_wallet` 开关（主网自 3.2.16 起为开启），不应通过打开旧适配器来启用。
 - 不得使用“从第 0 块开放挖矿的公平启动”“生产就绪”或“已完成外审”等未经事实支持的宣传。
 
 公开 L1 已完成检查点冻结、双环境 Stage-B 核准及正式版本发布。下载目录只提供相应正式制品；不得混放历史候选版本。历史发射门槛用于说明批准过程，不表示主网仍未开放。

@@ -1,4 +1,4 @@
-# Production custody decision package — NOT production activation
+# Production custody options for operators
 
 The current implementation and tests use exportable lab seeds. Their protocol
 can stop cooperating writers; it cannot revoke a seed that already exists in an
