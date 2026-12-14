@@ -322,9 +322,36 @@ class BTCKDaemon:
     async def accept_relayed_transaction(self, tx):
         return await self._admit_transaction_async(tx,remote=True)
 
-    def _template_transactions(self):
+    def _template_merge_conflicts(self,parents):
+        """Txids and outpoints already carried by the template's merge set (M1).
+
+        The mempool is only reconciled with the selected chain.  A side tip
+        merged by the template may already contain (or conflict with) a
+        mempool transaction; including it again would make the node reject its
+        own block.  Returns None when the merge set cannot be computed, so the
+        caller falls back to a transaction-free (always valid) template.
+        """
+        if len(parents)<2:return set(),set()
+        try:merge_set=self.dag._calculate_merge_set(parents[0],parents)
+        except Exception:return None
+        txids=set();spent=set()
+        for block_hash in merge_set:
+            for tx in self.dag.blocks[block_hash].transactions:
+                txids.add(tx.txid)
+                for inp in tx.inputs:spent.add((inp.prev_txid,inp.prev_vout))
+        return txids,spent
+
+    def _template_transactions(self,parents=None):
+        conflicts=self._template_merge_conflicts(list(parents or []))
+        if conflicts is None:return []
+        merged_txids,merged_spent=conflicts;excluded=set()
         selected=[];size=0;inputs=0
         for tx in self.mempool.values():
+            # Skip anything the merge set already holds or spends, and every
+            # mempool descendant of a skipped transaction.
+            if tx.txid in merged_txids or any((i.prev_txid,i.prev_vout) in merged_spent
+                                              or i.prev_txid in excluded for i in tx.inputs):
+                excluded.add(tx.txid);continue
             encoded=self._transaction_bytes(tx)
             if size+len(encoded)>1024*1024 or inputs+len(tx.inputs)>128:break
             selected.append(transaction_to_dict(tx));size+=len(encoded);inputs+=len(tx.inputs)
@@ -723,7 +750,7 @@ class BTCKDaemon:
                     "target_bits": target_bits,
                     "blue_score": selected.blue_score + 1,
                     "timestamp": self._template_timestamp(tips),
-                    "transactions": self._template_transactions(),
+                    "transactions": self._template_transactions(tips),
                     "mempool_size": len(self.mempool),
                     "transaction_relay_peers": sum(1 for p in self.p2p.peers.values() if p.handshake_complete and p.tx_relay),
                 },
